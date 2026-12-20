@@ -61,6 +61,9 @@
       refreshWeatherNow: "立即更新天氣",
       resetTimer: "重置播放計時",
       done: "完成",
+      volume: "音量",
+      mute: "靜音",
+      unmute: "取消靜音",
       weekdays: ["日", "一", "二", "三", "四", "五", "六"]
     },
     en: {
@@ -114,6 +117,9 @@
       refreshWeatherNow: "Refresh weather now",
       resetTimer: "Reset session timer",
       done: "Done",
+      volume: "Volume",
+      mute: "Mute",
+      unmute: "Unmute",
       weekdays: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     },
     ja: {
@@ -167,6 +173,9 @@
       refreshWeatherNow: "天気を今すぐ更新",
       resetTimer: "タイマーをリセット",
       done: "完了",
+      volume: "音量",
+      mute: "ミュート",
+      unmute: "ミュート解除",
       weekdays: ["日", "月", "火", "水", "木", "金", "土"]
     },
     ko: {
@@ -220,6 +229,9 @@
       refreshWeatherNow: "지금 날씨 업데이트",
       resetTimer: "타이머 초기화",
       done: "완료",
+      volume: "볼륨",
+      mute: "음소거",
+      unmute: "음소거 해제",
       weekdays: ["일", "월", "화", "수", "목", "금", "토"]
     }
   };

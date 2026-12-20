@@ -1,5 +1,5 @@
 /**
- * Spotify 自訂置頂迷你播放器 - Content Script (v1.3.0)
+ * Spotify 自訂置頂迷你播放器 - Content Script (v1.4.0)
  * 新增／強化：
  * 1. 四國語言（繁體中文 / English / 日本語 / 한국어），首次開啟自動跳出語言選擇畫面。
  * 2. 頂部常駐小齒輪（設定）按鈕，可隨時切換語言、立即更新天氣、重置本次播放計時器。
@@ -35,6 +35,7 @@
   let weatherTimer = null;
   let resizeSaveTimer = null;
   let isSeeking = false;
+  let isAdjustingVolume = false;
   let lastTrackSignature = "";
   let pipElements = null;
   let settingsPopoverOpen = false;
@@ -258,6 +259,8 @@
     const progressInput = Q(S().progressInput);
     const posEl = Q(S().positionText);
     const durEl = Q(S().durationText);
+    const volumeInput = Q(S().volumeInput);
+    const muteBtn = Q(S().muteButton);
 
     const ms = getMediaSessionInfo();
     const dt = parseDocumentTitle();
@@ -297,6 +300,31 @@
     if (!duration && durEl) duration = parseTimeText(durEl.textContent);
     if (!position && posEl) position = parseTimeText(posEl.textContent);
 
+    let volume = 1;
+    let hasVolumeInput = false;
+    if (volumeInput) {
+      const min = Number(volumeInput.min) || 0;
+      const max = Number(volumeInput.max);
+      const val = Number(volumeInput.value);
+      if (Number.isFinite(val) && Number.isFinite(max) && max > min) {
+        volume = Math.max(0, Math.min(1, (val - min) / (max - min)));
+        hasVolumeInput = true;
+      }
+    }
+
+    let isMuted = volume <= 0.001 && hasVolumeInput;
+    if (muteBtn) {
+      const ml = (muteBtn.getAttribute("aria-label") || "").toLowerCase();
+      if (
+        ml.includes("unmute") ||
+        ml.includes("取消靜音") ||
+        ml.includes("ミュート解除") ||
+        ml.includes("음소거 해제")
+      ) {
+        isMuted = true;
+      }
+    }
+
     return {
       title,
       artist,
@@ -305,7 +333,10 @@
       hasLikeBtn: Boolean(likeBtn),
       isPlaying,
       position,
-      duration
+      duration,
+      volume,
+      isMuted,
+      hasVolumeCtrl: Boolean(hasVolumeInput || muteBtn)
     };
   }
 
@@ -342,6 +373,41 @@
       container.dispatchEvent(
         new MouseEvent("click", { bubbles: true, cancelable: true, clientX, clientY })
       );
+    }
+  }
+
+  function setVolumeRatio(ratio) {
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const input = Q(S().volumeInput);
+    if (input) {
+      const min = Number(input.min) || 0;
+      const max = Number(input.max);
+      const effectiveMax = Number.isFinite(max) && max > min ? max : 1;
+      const targetValue = min + clamped * (effectiveMax - min);
+      const nativeSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        "value"
+      )?.set;
+      if (nativeSetter) {
+        nativeSetter.call(input, String(targetValue));
+      } else {
+        input.value = String(targetValue);
+      }
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+
+    const container = Q(S().volumeBarContainer);
+    if (container) {
+      const rect = container.getBoundingClientRect();
+      if (rect.width > 0) {
+        const clientX = rect.left + rect.width * clamped;
+        const clientY = rect.top + rect.height / 2;
+        container.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true, clientX, clientY })
+        );
+      }
     }
   }
 
@@ -405,25 +471,25 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 6px;
+        flex-wrap: wrap;
+        gap: 4px 6px;
         flex-shrink: 0;
-        min-height: 24px;
+        min-height: 22px;
       }
       .status-widget {
         display: inline-flex;
         align-items: center;
-        gap: 5px;
+        flex-wrap: wrap;
+        gap: 1px 5px;
         padding: 3px 8px;
-        border-radius: 999px;
+        border-radius: 12px;
         background: rgba(0, 0, 0, 0.46);
         border: 1px solid rgba(255, 255, 255, 0.14);
         backdrop-filter: blur(8px);
         font-size: 10.5px;
         line-height: 1.25;
         color: rgba(255, 255, 255, 0.92);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        max-width: 100%;
         min-width: 0;
         font-variant-numeric: tabular-nums;
       }
@@ -441,8 +507,8 @@
         color: #a7f3c2;
         font-weight: 600;
         cursor: pointer;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex-shrink: 0;
       }
       .status-weather:hover {
         color: #ffffff;
@@ -450,6 +516,8 @@
       .status-timer {
         color: #fde68a;
         font-weight: 600;
+        white-space: nowrap;
+        flex-shrink: 0;
       }
 
       .top-actions {
@@ -662,6 +730,51 @@
         box-shadow: 0 1px 4px rgba(0,0,0,0.45);
       }
 
+      /* 音量控制列 */
+      .volume-wrap {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 20px;
+      }
+      .mute-btn {
+        width: 22px;
+        height: 22px;
+        flex-shrink: 0;
+        color: rgba(255,255,255,0.82);
+      }
+      .mute-btn.muted {
+        color: #f87171;
+      }
+      .volume-slider {
+        flex: 1;
+        min-width: 44px;
+        -webkit-appearance: none;
+        appearance: none;
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255,255,255,0.24);
+        outline: none;
+        cursor: pointer;
+      }
+      .volume-slider::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #ffffff;
+        box-shadow: 0 1px 4px rgba(0,0,0,0.45);
+      }
+      .volume-val {
+        font-size: 10px;
+        color: rgba(255,255,255,0.72);
+        font-variant-numeric: tabular-nums;
+        min-width: 28px;
+        text-align: right;
+        flex-shrink: 0;
+      }
+
       .inline-controls {
         display: none;
         align-items: center;
@@ -695,6 +808,8 @@
         flex-direction: column;
         gap: 10px;
         box-shadow: 0 16px 36px rgba(0,0,0,0.65);
+        max-height: 100%;
+        overflow-y: auto;
       }
       .dialog h2 {
         font-size: 14px;
@@ -746,25 +861,11 @@
         padding: 6px;
       }
 
-      /* 窄視窗自動精簡文字避免擠壓 */
-      @media (max-width: 390px) {
-        .status-date,
-        .status-sep.date-sep {
-          display: none;
-        }
-      }
-      @media (max-width: 315px) {
-        .status-timer,
-        .status-sep.timer-sep {
-          display: none;
-        }
-      }
-
       /* 精簡卡片模式 */
       .app.mode-compact .content {
-        padding: 9px 11px;
+        padding: 8px 10px;
         justify-content: space-between;
-        gap: 6px;
+        gap: 5px;
       }
       .app.mode-compact .cover-wrap {
         display: none;
@@ -776,19 +877,19 @@
         display: flex;
       }
       .app.mode-compact .ctrl-play {
-        width: 36px;
-        height: 36px;
+        width: 34px;
+        height: 34px;
       }
       .app.mode-compact .ctrl-sm {
-        width: 28px;
-        height: 28px;
+        width: 26px;
+        height: 26px;
       }
 
       /* 迷你長條模式 */
       .app.mode-bar .content {
-        padding: 7px 10px 8px;
-        justify-content: center;
-        gap: 6px;
+        padding: 6px 9px 7px;
+        justify-content: space-between;
+        gap: 4px;
       }
       .app.mode-bar .cover-wrap,
       .app.mode-bar .progress-wrap {
@@ -796,11 +897,11 @@
       }
       .app.mode-bar .thumb-img {
         display: block;
-        width: 38px;
-        height: 38px;
+        width: 36px;
+        height: 36px;
       }
       .app.mode-bar .meta-row {
-        gap: 8px;
+        gap: 7px;
       }
       .app.mode-bar .title {
         font-size: 13px;
@@ -812,12 +913,211 @@
         display: flex;
       }
       .app.mode-bar .ctrl-play {
-        width: 32px;
-        height: 32px;
+        width: 30px;
+        height: 30px;
       }
       .app.mode-bar .ctrl-sm {
-        width: 26px;
-        height: 26px;
+        width: 24px;
+        height: 24px;
+      }
+
+      /* RWD：窄視窗（保留天氣與累計時間，僅精簡非關鍵文字與間距） */
+      @media (max-width: 420px) {
+        .status-date,
+        .status-sep.date-sep {
+          display: none;
+        }
+        .status-widget {
+          font-size: 10px;
+          padding: 2px 7px;
+        }
+      }
+      @media (max-width: 340px) {
+        .content {
+          padding: 6px 8px 7px;
+          gap: 5px;
+        }
+        .weather-city {
+          display: none;
+        }
+        .status-widget {
+          font-size: 9.5px;
+          padding: 2px 6px;
+          gap: 1px 4px;
+        }
+        .mini-chip {
+          padding: 1px 5px;
+          font-size: 9.5px;
+        }
+        .gear-btn {
+          width: 21px;
+          height: 21px;
+        }
+        .title {
+          font-size: 13px;
+        }
+        .artist {
+          font-size: 11px;
+        }
+        .meta-row {
+          gap: 6px;
+        }
+        .thumb-img {
+          width: 36px;
+          height: 36px;
+        }
+        .like-btn {
+          width: 26px;
+          height: 26px;
+        }
+      }
+      @media (max-width: 260px) {
+        .content {
+          padding: 5px 6px 6px;
+          gap: 4px;
+        }
+        .top-bar {
+          gap: 3px;
+        }
+        .status-widget {
+          font-size: 9px;
+          padding: 2px 5px;
+          gap: 1px 3px;
+        }
+        .volume-val {
+          display: none;
+        }
+        .inline-controls {
+          gap: 2px;
+        }
+        .ctrl-play,
+        .app.mode-compact .ctrl-play,
+        .app.mode-bar .ctrl-play {
+          width: 28px;
+          height: 28px;
+        }
+        .ctrl-sm,
+        .app.mode-compact .ctrl-sm,
+        .app.mode-bar .ctrl-sm {
+          width: 22px;
+          height: 22px;
+        }
+        .thumb-img,
+        .app.mode-bar .thumb-img {
+          width: 30px;
+          height: 30px;
+        }
+      }
+
+      /* RWD：視窗高度自動調整（即使未切換模式按鈕也會自動排版） */
+      @media (max-height: 240px) {
+        .content {
+          padding: 6px 9px;
+          gap: 4px;
+          justify-content: space-between;
+        }
+        .cover-wrap {
+          display: none;
+        }
+        .thumb-img {
+          display: block;
+          width: 38px;
+          height: 38px;
+        }
+        .inline-controls {
+          display: flex;
+        }
+        .ctrl-play {
+          width: 32px;
+          height: 32px;
+        }
+        .ctrl-sm {
+          width: 24px;
+          height: 24px;
+        }
+        .info-section {
+          gap: 4px;
+        }
+      }
+      @media (max-height: 155px) {
+        .content {
+          padding: 5px 8px;
+          gap: 3px;
+        }
+        .progress-wrap {
+          display: none;
+        }
+        .status-widget {
+          font-size: 9.5px;
+          padding: 2px 6px;
+        }
+        .thumb-img,
+        .app.mode-bar .thumb-img {
+          width: 32px;
+          height: 32px;
+        }
+        .title {
+          font-size: 12.5px;
+        }
+        .artist {
+          font-size: 10.5px;
+        }
+        .volume-wrap {
+          min-height: 16px;
+          gap: 5px;
+        }
+        .mute-btn {
+          width: 19px;
+          height: 19px;
+        }
+      }
+      @media (max-height: 118px) {
+        .content {
+          padding: 4px 7px;
+          gap: 2px;
+        }
+        .artist {
+          display: none;
+        }
+        .top-bar {
+          min-height: 18px;
+        }
+        .status-widget {
+          font-size: 9px;
+          padding: 1px 5px;
+        }
+        .mini-chip {
+          padding: 1px 4px;
+          font-size: 9px;
+        }
+        .gear-btn {
+          width: 18px;
+          height: 18px;
+        }
+        .thumb-img,
+        .app.mode-bar .thumb-img {
+          width: 26px;
+          height: 26px;
+        }
+        .title {
+          font-size: 12px;
+        }
+        .ctrl-play,
+        .app.mode-compact .ctrl-play,
+        .app.mode-bar .ctrl-play {
+          width: 26px;
+          height: 26px;
+        }
+        .ctrl-sm,
+        .app.mode-compact .ctrl-sm,
+        .app.mode-bar .ctrl-sm {
+          width: 21px;
+          height: 21px;
+        }
+        .like-btn {
+          width: 22px;
+          height: 22px;
+        }
       }
     `;
   }
@@ -842,6 +1142,43 @@
   }
   function svgGear() {
     return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
+  }
+
+  function svgVolHigh() {
+    return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+  }
+  function svgVolLow() {
+    return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>`;
+  }
+  function svgVolMute() {
+    return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
+  }
+
+  function renderVolumeUI(volume, isMuted, hasCtrl = true) {
+    if (!pipElements || !pipElements.volumeSlider) return;
+    const displayRatio = isMuted ? 0 : Math.max(0, Math.min(1, volume));
+    const pct = Math.round(displayRatio * 100);
+    pipElements.volumeSlider.value = String(pct);
+    pipElements.volumeSlider.style.background = `linear-gradient(90deg, #1db954 ${pct}%, rgba(255,255,255,0.24) ${pct}%)`;
+    pipElements.volumeSlider.title = `${t("volume")}: ${pct}%`;
+    pipElements.volumeVal.textContent = `${pct}%`;
+
+    pipElements.muteBtn.classList.toggle("muted", isMuted);
+    if (isMuted || displayRatio <= 0.001) {
+      pipElements.muteBtn.innerHTML = svgVolMute();
+      pipElements.muteBtn.title = t("unmute");
+    } else if (displayRatio < 0.5) {
+      pipElements.muteBtn.innerHTML = svgVolLow();
+      pipElements.muteBtn.title = t("mute");
+    } else {
+      pipElements.muteBtn.innerHTML = svgVolHigh();
+      pipElements.muteBtn.title = t("mute");
+    }
+
+    const wrap = pipElements.volumeWrap;
+    if (wrap) {
+      wrap.style.opacity = hasCtrl ? "1" : "0.45";
+    }
   }
 
   function applyLanguageToPip() {
@@ -890,11 +1227,12 @@
     pipElements.timeText.textContent = `${hh}:${min}`;
 
     const cityLabel = window.spotifyPipFormatCity(weatherState.rawCity, weatherState.rawRegion, lang);
+    const safeCity = cityLabel.replace(/[<>&"']/g, "");
     if (weatherState.temp !== null) {
-      pipElements.weatherText.textContent = `${weatherState.icon} ${cityLabel} ${weatherState.temp}°C`;
+      pipElements.weatherText.innerHTML = `${weatherState.icon} <span class="weather-city">${safeCity} </span>${weatherState.temp}°C`;
       pipElements.weatherText.title = t("weatherTitle");
     } else {
-      pipElements.weatherText.textContent = `${weatherState.icon} ${cityLabel} --°C`;
+      pipElements.weatherText.innerHTML = `${weatherState.icon} <span class="weather-city">${safeCity} </span>--°C`;
       pipElements.weatherText.title = t("weatherFail");
     }
 
@@ -984,6 +1322,10 @@
     pipElements.likeBtn.title = state.isLiked ? t("likeRemove") : t("likeAdd");
     pipElements.likeBtn.style.opacity = state.hasLikeBtn ? "1" : "0.4";
 
+    if (!isAdjustingVolume) {
+      renderVolumeUI(state.volume, state.isMuted, state.hasVolumeCtrl);
+    }
+
     // 更新本地插值錨點：當播放狀態改變、總長改變、或實際進度誤差大於 1.5 秒時重新校正
     const expectedPos = playbackAnchor.isPlaying
       ? playbackAnchor.position + (now - playbackAnchor.updatedAt) / 1000
@@ -1066,6 +1408,12 @@
             <span class="time pos-time">0:00</span>
             <input class="seek" type="range" min="0" max="100" step="0.1" value="0" />
             <span class="time right dur-time">0:00</span>
+          </div>
+
+          <div class="volume-wrap">
+            <button type="button" class="icon-btn mute-btn" title="Mute">${svgVolHigh()}</button>
+            <input class="volume-slider" type="range" min="0" max="100" step="1" value="100" />
+            <span class="volume-val">100%</span>
           </div>
         </div>
       </div>
@@ -1224,6 +1572,41 @@
     seek.addEventListener("pointerup", finishSeek);
     seek.addEventListener("change", finishSeek);
 
+    const volumeWrap = app.querySelector(".volume-wrap");
+    const muteBtn = app.querySelector(".mute-btn");
+    const volumeSlider = app.querySelector(".volume-slider");
+    const volumeVal = app.querySelector(".volume-val");
+
+    muteBtn.addEventListener("click", () => {
+      clickControl(S().muteButton);
+      setTimeout(syncFromSpotifyDOM, 120);
+    });
+
+    volumeSlider.addEventListener("pointerdown", () => { isAdjustingVolume = true; });
+    volumeSlider.addEventListener("input", () => {
+      const pct = Math.max(0, Math.min(100, Number(volumeSlider.value)));
+      setVolumeRatio(pct / 100);
+      renderVolumeUI(pct / 100, pct === 0, true);
+    });
+    const finishVolume = () => {
+      if (!isAdjustingVolume) return;
+      isAdjustingVolume = false;
+      const pct = Math.max(0, Math.min(100, Number(volumeSlider.value)));
+      setVolumeRatio(pct / 100);
+      setTimeout(syncFromSpotifyDOM, 120);
+    };
+    volumeSlider.addEventListener("pointerup", finishVolume);
+    volumeSlider.addEventListener("change", finishVolume);
+
+    volumeWrap.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const cur = Number(volumeSlider.value) || 0;
+      const step = e.deltaY < 0 ? 5 : -5;
+      const next = Math.max(0, Math.min(100, cur + step));
+      setVolumeRatio(next / 100);
+      renderVolumeUI(next / 100, next === 0, true);
+    }, { passive: false });
+
     pipElements = {
       app,
       ambientBg: app.querySelector(".ambient-bg"),
@@ -1238,6 +1621,10 @@
       seek,
       posTime: app.querySelector(".pos-time"),
       durTime: app.querySelector(".dur-time"),
+      volumeWrap,
+      muteBtn,
+      volumeSlider,
+      volumeVal,
       modeChips,
       gearBtn,
       dateText: app.querySelector(".status-date"),

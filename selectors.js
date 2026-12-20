@@ -1,5 +1,5 @@
 /**
- * Spotify 網頁版 DOM 選擇器集中管理檔（v1.1.0 強化版）
+ * Spotify 網頁版 DOM 選擇器集中管理檔（v1.4.0 強化版）
  * 除了多種 DOM 備援選擇器外，content.js 還會自動結合
  * navigator.mediaSession.metadata 與 document.title，大幅降低改版失效風險。
  */
@@ -115,6 +115,27 @@
     ],
     durationText: [
       '[data-testid="playback-duration"]'
+    ],
+
+    // 音量控制（靜音按鈕與音量滑桿）
+    volumeBarContainer: [
+      '[data-testid="volume-bar"] [data-testid="progress-bar"]',
+      '[data-testid="volume-bar"]'
+    ],
+    volumeInput: [
+      '[data-testid="volume-bar"] input[type="range"]',
+      '[data-testid="volume-bar-slider"] input[type="range"]',
+      'input[data-testid="volume-bar-slider"]',
+      'footer [data-testid="volume-bar"] input[type="range"]'
+    ],
+    muteButton: [
+      'button[data-testid="volume-bar-toggle-mute-button"]',
+      '[data-testid="volume-bar"] button[aria-label*="靜音"]',
+      '[data-testid="volume-bar"] button[aria-label*="Mute"]',
+      '[data-testid="volume-bar"] button[aria-label*="Unmute"]',
+      '[data-testid="volume-bar"] button[aria-label*="ミュート"]',
+      '[data-testid="volume-bar"] button[aria-label*="음소거"]',
+      '[data-testid="volume-bar"] button'
     ]
   };
 

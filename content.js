@@ -1,43 +1,61 @@
 /**
- * Spotify 自訂置頂迷你播放器 - Content Script (v1.2.0)
- * 新增功能：
- * - 播放器旁新增精簡的「即時日期時間＋所在城市溫度」顯示區塊（免 API Key）。
- * - 透過 GeoJS IP 定位取得目前城市（失敗則備援台北），再以 Open-Meteo 取得即時氣溫與天氣圖示，快取 15 分鐘。
+ * Spotify 自訂置頂迷你播放器 - Content Script (v1.3.0)
+ * 新增／強化：
+ * 1. 四國語言（繁體中文 / English / 日本語 / 한국어），首次開啟自動跳出語言選擇畫面。
+ * 2. 頂部常駐小齒輪（設定）按鈕，可隨時切換語言、立即更新天氣、重置本次播放計時器。
+ * 3. 天氣改為固定每 10 分鐘自動排程更新（免 API Key：GeoJS + Open-Meteo）。
+ * 4. 自動啟動本次開啟播放器後的累計播放計時器（僅於播放中累加）。
+ * 5. 播放條進度改為在 PiP 視窗內進行「每秒本地時間插值」，解決 Spotify 分頁在背景時 Chrome 節流造成 5 秒才跳一次的問題。
  */
 (() => {
   if (window.__SPOTIFY_CUSTOM_PIP_LOADED__) return;
   window.__SPOTIFY_CUSTOM_PIP_LOADED__ = true;
 
   const DEFAULT_SETTINGS = {
-    width: 300,
-    height: 410,
+    width: 320,
+    height: 440,
     mode: "full", // full | compact | bar
-    rememberResize: true
+    rememberResize: true,
+    language: "" // 空字串代表尚未選擇，首次開啟 PiP 時會跳出選擇畫面
   };
 
   const MODE_DEFAULT_SIZES = {
-    full: { width: 300, height: 424 },
-    compact: { width: 360, height: 170 },
-    bar: { width: 440, height: 112 }
+    full: { width: 320, height: 440 },
+    compact: { width: 380, height: 175 },
+    bar: { width: 460, height: 116 }
   };
 
   const WEATHER_CACHE_KEY = "spotifyPipWeatherCache";
-  const WEATHER_TTL_MS = 15 * 60 * 1000;
-  const WEEKDAYS_ZH = ["日", "一", "二", "三", "四", "五", "六"];
+  const WEATHER_INTERVAL_MS = 10 * 60 * 1000; // 固定每 10 分鐘自動更新
 
   let settings = { ...DEFAULT_SETTINGS };
   let pipWindow = null;
-  let syncTimer = null;
-  let clockTimer = null;
+  let domSyncTimer = null;
+  let pipTickTimer = null;
   let weatherTimer = null;
   let resizeSaveTimer = null;
   let isSeeking = false;
   let lastTrackSignature = "";
   let pipElements = null;
-  let weatherState = { city: "定位中", temp: null, icon: "🌡️" };
+  let settingsPopoverOpen = false;
+
+  // 天氣狀態（保留原始 city/region 以支援即時切換語言顯示）
+  let weatherState = { rawCity: "", rawRegion: "", temp: null, icon: "🌡️" };
+
+  // 本地每秒插值播放進度與本次累計播放計時器
+  let playbackAnchor = {
+    position: 0,
+    duration: 0,
+    isPlaying: false,
+    updatedAt: Date.now()
+  };
+  let sessionPlayedMs = 0;
+  let lastSessionTickAt = Date.now();
 
   const S = () => window.SPOTIFY_PIP_SELECTORS;
   const Q = (list, root) => window.spotifyPipQuery(list, root);
+  const currentLang = () => settings.language || "zh-TW";
+  const t = (key) => window.spotifyPipT(currentLang(), key);
 
   async function loadSettings() {
     try {
@@ -45,18 +63,14 @@
       if (data && data.spotifyPipSettings) {
         settings = { ...DEFAULT_SETTINGS, ...data.spotifyPipSettings };
       }
-    } catch (_) {
-      // 忽略 storage 讀取失敗
-    }
+    } catch (_) {}
   }
 
   async function saveSettings(partial) {
     settings = { ...settings, ...partial };
     try {
       await chrome.storage.local.set({ spotifyPipSettings: settings });
-    } catch (_) {
-      // 忽略 storage 寫入失敗
-    }
+    } catch (_) {}
   }
 
   function weatherCodeToIcon(code) {
@@ -71,50 +85,23 @@
     return "🌡️";
   }
 
-  function formatCityName(rawCity, region) {
-    const cityMap = {
-      Taipei: "台北",
-      "Taipei City": "台北",
-      "New Taipei": "新北",
-      "New Taipei City": "新北",
-      Taoyuan: "桃園",
-      Taichung: "台中",
-      Tainan: "台南",
-      Kaohsiung: "高雄",
-      Hsinchu: "新竹",
-      Keelung: "基隆",
-      Chiayi: "嘉義",
-      Hualien: "花蓮",
-      Yilan: "宜蘭",
-      Tokyo: "東京",
-      Osaka: "大阪",
-      Seoul: "首爾"
-    };
-    const key = (rawCity || "").trim();
-    if (cityMap[key]) return cityMap[key];
-    const rKey = (region || "").trim();
-    if (cityMap[rKey]) return cityMap[rKey];
-    return key || rKey || "台北";
-  }
-
   async function fetchWeatherIfNeeded(force = false) {
     try {
       if (!force) {
         const cached = await chrome.storage.local.get(WEATHER_CACHE_KEY);
         const item = cached && cached[WEATHER_CACHE_KEY];
-        if (item && Date.now() - item.updatedAt < WEATHER_TTL_MS) {
+        if (item && Date.now() - item.updatedAt < WEATHER_INTERVAL_MS) {
           weatherState = item.data;
           renderClockAndWeather();
           return;
         }
       }
-    } catch (_) {
-      // 忽略快取讀取失敗
-    }
+    } catch (_) {}
 
     let lat = 25.033;
     let lon = 121.5654;
-    let city = "台北";
+    let rawCity = "Taipei";
+    let rawRegion = "Taipei City";
 
     try {
       const geoRes = await fetch("https://get.geojs.io/v1/ip/geo.json");
@@ -126,11 +113,10 @@
           lat = parsedLat;
           lon = parsedLon;
         }
-        city = formatCityName(geo.city, geo.region);
+        rawCity = geo.city || rawCity;
+        rawRegion = geo.region || rawRegion;
       }
-    } catch (_) {
-      // 若 IP 定位失敗則備援台北市座標
-    }
+    } catch (_) {}
 
     try {
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code&timezone=auto`;
@@ -143,41 +129,18 @@
             ? Math.round(current.temperature_2m)
             : null;
         const icon = weatherCodeToIcon(current.weather_code);
-        weatherState = { city, temp, icon };
+        weatherState = { rawCity, rawRegion, temp, icon };
         try {
           await chrome.storage.local.set({
             [WEATHER_CACHE_KEY]: { updatedAt: Date.now(), data: weatherState }
           });
-        } catch (_) {
-          // 忽略寫入快取失敗
-        }
+        } catch (_) {}
       }
     } catch (_) {
-      weatherState = { city, temp: null, icon: "🌡️" };
+      weatherState = { rawCity, rawRegion, temp: null, icon: "🌡️" };
     }
 
     renderClockAndWeather();
-  }
-
-  function renderClockAndWeather() {
-    if (!pipWindow || pipWindow.closed || !pipElements) return;
-    const now = new Date();
-    const mm = String(now.getMonth() + 1).padStart(2, "0");
-    const dd = String(now.getDate()).padStart(2, "0");
-    const wd = WEEKDAYS_ZH[now.getDay()];
-    const hh = String(now.getHours()).padStart(2, "0");
-    const min = String(now.getMinutes()).padStart(2, "0");
-
-    pipElements.dateText.textContent = `${mm}/${dd} (${wd})`;
-    pipElements.timeText.textContent = `${hh}:${min}`;
-
-    if (weatherState.temp !== null) {
-      pipElements.weatherText.textContent = `${weatherState.icon} ${weatherState.city} ${weatherState.temp}°C`;
-      pipElements.weatherText.title = `${weatherState.city}目前氣溫 ${weatherState.temp}°C（點擊重新整理）`;
-    } else {
-      pipElements.weatherText.textContent = `${weatherState.icon} ${weatherState.city} --°C`;
-      pipElements.weatherText.title = "暫時無法取得氣溫，點擊重試";
-    }
   }
 
   function formatTime(sec) {
@@ -186,6 +149,17 @@
     const m = Math.floor(total / 60);
     const s = total % 60;
     return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function formatSessionTime(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
   function parseTimeText(text) {
@@ -252,7 +226,9 @@
       ariaLabel.includes("remove") ||
       ariaLabel.includes("移除") ||
       ariaLabel.includes("unlike") ||
-      ariaLabel.includes("取消")
+      ariaLabel.includes("取消") ||
+      ariaLabel.includes("削除") ||
+      ariaLabel.includes("삭제")
     ) {
       return true;
     }
@@ -290,7 +266,7 @@
     const domArtist = artistEl ? artistEl.textContent.trim() : "";
     const domCover = coverEl ? upgradeCoverUrl(coverEl.currentSrc || coverEl.src || "") : "";
 
-    const title = domTitle || (ms && ms.title) || (dt && dt.title) || "尚未播放音樂";
+    const title = domTitle || (ms && ms.title) || (dt && dt.title) || t("notPlaying");
     const artist = domArtist || (ms && ms.artist) || (dt && dt.artist) || "open.spotify.com";
     const cover = domCover || (ms && upgradeCoverUrl(ms.cover)) || "";
 
@@ -299,7 +275,11 @@
     let isPlaying = false;
     if (playPauseBtn) {
       const label = (playPauseBtn.getAttribute("aria-label") || "").toLowerCase();
-      isPlaying = label.includes("pause") || label.includes("暫停");
+      isPlaying =
+        label.includes("pause") ||
+        label.includes("暫停") ||
+        label.includes("一時停止") ||
+        label.includes("일시정지");
     } else if (navigator.mediaSession) {
       isPlaying = navigator.mediaSession.playbackState === "playing";
     }
@@ -379,7 +359,7 @@
         overflow: hidden;
         background: #121212;
         color: #ffffff;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", "Noto Sans JP", "Noto Sans KR", sans-serif;
       }
       .app {
         position: relative;
@@ -404,7 +384,7 @@
       .shade {
         position: absolute;
         inset: 0;
-        background: linear-gradient(180deg, rgba(18,18,18,0.25) 0%, rgba(18,18,18,0.82) 72%, rgba(14,14,14,0.96) 100%);
+        background: linear-gradient(180deg, rgba(18,18,18,0.28) 0%, rgba(18,18,18,0.82) 72%, rgba(14,14,14,0.96) 100%);
         pointer-events: none;
         z-index: 1;
       }
@@ -420,22 +400,22 @@
         gap: 8px;
       }
 
-      /* 頂部列：左側日期時間＋城市溫度，右側模式切換按鈕（所有模式皆常駐） */
+      /* 頂部列：左側日期時間＋城市溫度＋播放計時，右側模式切換＋設定齒輪 */
       .top-bar {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 6px;
         flex-shrink: 0;
-        min-height: 22px;
+        min-height: 24px;
       }
       .status-widget {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
+        gap: 5px;
         padding: 3px 8px;
         border-radius: 999px;
-        background: rgba(0, 0, 0, 0.42);
+        background: rgba(0, 0, 0, 0.46);
         border: 1px solid rgba(255, 255, 255, 0.14);
         backdrop-filter: blur(8px);
         font-size: 10.5px;
@@ -455,7 +435,7 @@
         color: #ffffff;
       }
       .status-sep {
-        color: rgba(255, 255, 255, 0.32);
+        color: rgba(255, 255, 255, 0.3);
       }
       .status-weather {
         color: #a7f3c2;
@@ -467,12 +447,21 @@
       .status-weather:hover {
         color: #ffffff;
       }
+      .status-timer {
+        color: #fde68a;
+        font-weight: 600;
+      }
 
-      .mode-switch {
+      .top-actions {
         display: flex;
+        align-items: center;
         gap: 4px;
         flex-shrink: 0;
-        opacity: 0.72;
+      }
+      .mode-switch {
+        display: flex;
+        gap: 3px;
+        opacity: 0.75;
         transition: opacity 0.18s ease;
       }
       .app.hovered .mode-switch,
@@ -486,7 +475,7 @@
         border-radius: 999px;
         padding: 2px 7px;
         font-size: 10px;
-        line-height: 1.4;
+        line-height: 1.35;
         cursor: pointer;
         transition: background 0.15s, border-color 0.15s, color 0.15s;
       }
@@ -499,8 +488,27 @@
         color: #4bf088;
         font-weight: 600;
       }
+      .gear-btn {
+        width: 23px;
+        height: 23px;
+        border-radius: 50%;
+        border: 1px solid rgba(255,255,255,0.24);
+        background: rgba(0,0,0,0.48);
+        color: #f0f0f0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        font-size: 12px;
+        transition: transform 0.2s ease, background 0.15s, border-color 0.15s;
+      }
+      .gear-btn:hover {
+        background: rgba(255,255,255,0.18);
+        border-color: #1db954;
+        transform: rotate(24deg);
+      }
 
-      /* 完整封面模式 */
+      /* 封面區 */
       .cover-wrap {
         position: relative;
         flex: 1;
@@ -627,7 +635,7 @@
       }
       .time {
         font-size: 10px;
-        color: rgba(255,255,255,0.72);
+        color: rgba(255,255,255,0.76);
         font-variant-numeric: tabular-nums;
         min-width: 28px;
       }
@@ -661,12 +669,93 @@
         flex-shrink: 0;
       }
 
-      /* 視窗極窄時自動隱藏星期，避免擠壓模式切換鈕 */
-      @media (max-width: 310px) {
-        .status-date {
+      /* 首次語言選擇覆蓋層 & 齒輪設定彈窗 */
+      .overlay {
+        position: absolute;
+        inset: 0;
+        z-index: 20;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        background: rgba(12, 12, 12, 0.86);
+        backdrop-filter: blur(12px);
+        padding: 14px;
+      }
+      .overlay.open {
+        display: flex;
+      }
+      .dialog {
+        width: 100%;
+        max-width: 270px;
+        background: rgba(28, 28, 28, 0.96);
+        border: 1px solid rgba(255,255,255,0.16);
+        border-radius: 14px;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        box-shadow: 0 16px 36px rgba(0,0,0,0.65);
+      }
+      .dialog h2 {
+        font-size: 14px;
+        font-weight: 700;
+        color: #ffffff;
+      }
+      .dialog p {
+        font-size: 11px;
+        color: #b3b3b3;
+        line-height: 1.35;
+      }
+      .lang-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+      }
+      .dialog-btn {
+        border: 1px solid rgba(255,255,255,0.18);
+        background: #242424;
+        color: #f5f5f5;
+        border-radius: 8px;
+        padding: 7px 8px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background 0.15s, border-color 0.15s;
+      }
+      .dialog-btn:hover {
+        background: #303030;
+      }
+      .dialog-btn.active {
+        border-color: #1db954;
+        background: rgba(29, 185, 84, 0.22);
+        color: #4bf088;
+      }
+      .dialog-btn.primary {
+        background: #1db954;
+        border-color: #1db954;
+        color: #0b0b0b;
+        font-weight: 700;
+      }
+      .dialog-row {
+        display: flex;
+        gap: 6px;
+      }
+      .dialog-row .dialog-btn {
+        flex: 1;
+        font-size: 11px;
+        padding: 6px;
+      }
+
+      /* 窄視窗自動精簡文字避免擠壓 */
+      @media (max-width: 390px) {
+        .status-date,
+        .status-sep.date-sep {
           display: none;
         }
-        .status-sep.first {
+      }
+      @media (max-width: 315px) {
+        .status-timer,
+        .status-sep.timer-sep {
           display: none;
         }
       }
@@ -736,25 +825,108 @@
   function svgPlay() {
     return `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11-6.86a1 1 0 0 0 0-1.7l-11-6.86A1 1 0 0 0 8 5.14z"/></svg>`;
   }
-
   function svgPause() {
     return `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>`;
   }
-
   function svgPrev() {
     return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2v14H6V5zm3.5 7 9.5 7V5l-9.5 7z"/></svg>`;
   }
-
   function svgNext() {
     return `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M16 5h2v14h-2V5zM5 19l9.5-7L5 5v14z"/></svg>`;
   }
-
   function svgLiked() {
     return `<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1.15 14.2L6.9 12.25l1.4-1.4 2.55 2.53 5.25-5.25 1.4 1.41-6.65 6.66z"/></svg>`;
   }
-
   function svgAdd() {
     return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>`;
+  }
+  function svgGear() {
+    return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
+  }
+
+  function applyLanguageToPip() {
+    if (!pipElements) return;
+    const lang = currentLang();
+
+    pipElements.modeChips.forEach((chip) => {
+      if (chip.dataset.mode === "full") chip.textContent = t("modeFull");
+      if (chip.dataset.mode === "compact") chip.textContent = t("modeCompact");
+      if (chip.dataset.mode === "bar") chip.textContent = t("modeBar");
+    });
+
+    pipElements.gearBtn.title = t("settingsTitle");
+    pipElements.title.title = t("clickFocus");
+    pipElements.timerText.title = t("timerTitle");
+
+    pipElements.prevBtns.forEach((b) => { b.title = t("prev"); });
+    pipElements.nextBtns.forEach((b) => { b.title = t("next"); });
+
+    pipElements.settingsTitle.textContent = t("settingsTitle");
+    pipElements.settingsLangLabel.textContent = t("langLabel");
+    pipElements.btnRefreshWeather.textContent = t("refreshWeatherNow");
+    pipElements.btnResetTimer.textContent = t("resetTimer");
+    pipElements.btnSettingsDone.textContent = t("done");
+
+    pipElements.langBtns.forEach((b) => {
+      b.classList.toggle("active", b.dataset.lang === lang);
+    });
+
+    renderClockAndWeather();
+    updateLauncherButton();
+  }
+
+  function renderClockAndWeather() {
+    if (!pipWindow || pipWindow.closed || !pipElements) return;
+    const lang = currentLang();
+    const now = new Date();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const weekdays = window.spotifyPipT(lang, "weekdays");
+    const wd = Array.isArray(weekdays) ? weekdays[now.getDay()] : "";
+    const hh = String(now.getHours()).padStart(2, "0");
+    const min = String(now.getMinutes()).padStart(2, "0");
+
+    pipElements.dateText.textContent = `${mm}/${dd} (${wd})`;
+    pipElements.timeText.textContent = `${hh}:${min}`;
+
+    const cityLabel = window.spotifyPipFormatCity(weatherState.rawCity, weatherState.rawRegion, lang);
+    if (weatherState.temp !== null) {
+      pipElements.weatherText.textContent = `${weatherState.icon} ${cityLabel} ${weatherState.temp}°C`;
+      pipElements.weatherText.title = t("weatherTitle");
+    } else {
+      pipElements.weatherText.textContent = `${weatherState.icon} ${cityLabel} --°C`;
+      pipElements.weatherText.title = t("weatherFail");
+    }
+
+    pipElements.timerText.textContent = `⏱ ${formatSessionTime(sessionPlayedMs)}`;
+  }
+
+  function renderSmoothProgress() {
+    if (!pipWindow || pipWindow.closed || !pipElements || isSeeking) return;
+    const now = Date.now();
+    const deltaMs = Math.max(0, now - lastSessionTickAt);
+    lastSessionTickAt = now;
+
+    if (playbackAnchor.isPlaying) {
+      sessionPlayedMs += deltaMs;
+    }
+
+    let livePos = playbackAnchor.position;
+    if (playbackAnchor.isPlaying && playbackAnchor.duration > 0) {
+      const elapsedSec = (now - playbackAnchor.updatedAt) / 1000;
+      livePos = Math.min(playbackAnchor.duration, playbackAnchor.position + elapsedSec);
+    }
+
+    const ratio =
+      playbackAnchor.duration > 0
+        ? Math.min(100, (livePos / playbackAnchor.duration) * 100)
+        : 0;
+    pipElements.seek.value = String(ratio);
+    pipElements.seek.style.background = `linear-gradient(90deg, #1db954 ${ratio}%, rgba(255,255,255,0.24) ${ratio}%)`;
+    pipElements.posTime.textContent = formatTime(livePos);
+    pipElements.durTime.textContent = formatTime(playbackAnchor.duration);
+
+    renderClockAndWeather();
   }
 
   function applyModeToPip(mode, tryResize = false) {
@@ -770,24 +942,21 @@
       if (preset) {
         try {
           pipWindow.resizeTo(preset.width, preset.height);
-        } catch (_) {
-          // 忽略瀏覽器限制
-        }
+        } catch (_) {}
       }
     }
   }
 
-  function renderPipState() {
+  function syncFromSpotifyDOM() {
     if (!pipWindow || pipWindow.closed || !pipElements) return;
     const state = getPlayerState();
+    const now = Date.now();
 
     const sig = `${state.title}|${state.artist}|${state.cover}`;
     if (sig !== lastTrackSignature) {
       lastTrackSignature = sig;
       pipElements.title.textContent = state.title;
-      pipElements.title.title = state.title;
       pipElements.artist.textContent = state.artist;
-      pipElements.artist.title = state.artist;
 
       if (state.cover) {
         pipElements.cover.src = state.cover;
@@ -807,20 +976,31 @@
     const playHtml = state.isPlaying ? svgPause() : svgPlay();
     pipElements.playBtns.forEach((btn) => {
       btn.innerHTML = playHtml;
-      btn.title = state.isPlaying ? "暫停" : "播放";
+      btn.title = state.isPlaying ? t("pause") : t("play");
     });
 
     pipElements.likeBtn.classList.toggle("liked", state.isLiked);
     pipElements.likeBtn.innerHTML = state.isLiked ? svgLiked() : svgAdd();
-    pipElements.likeBtn.title = state.isLiked ? "從音樂庫移除" : "加入已按讚的歌曲";
+    pipElements.likeBtn.title = state.isLiked ? t("likeRemove") : t("likeAdd");
     pipElements.likeBtn.style.opacity = state.hasLikeBtn ? "1" : "0.4";
 
-    if (!isSeeking) {
-      const ratio = state.duration > 0 ? Math.min(100, (state.position / state.duration) * 100) : 0;
-      pipElements.seek.value = String(ratio);
-      pipElements.seek.style.background = `linear-gradient(90deg, #1db954 ${ratio}%, rgba(255,255,255,0.24) ${ratio}%)`;
-      pipElements.posTime.textContent = formatTime(state.position);
-      pipElements.durTime.textContent = formatTime(state.duration);
+    // 更新本地插值錨點：當播放狀態改變、總長改變、或實際進度誤差大於 1.5 秒時重新校正
+    const expectedPos = playbackAnchor.isPlaying
+      ? playbackAnchor.position + (now - playbackAnchor.updatedAt) / 1000
+      : playbackAnchor.position;
+
+    if (
+      state.isPlaying !== playbackAnchor.isPlaying ||
+      Math.abs(state.duration - playbackAnchor.duration) > 0.5 ||
+      Math.abs(state.position - expectedPos) > 1.5 ||
+      !state.isPlaying
+    ) {
+      playbackAnchor = {
+        position: state.position,
+        duration: state.duration,
+        isPlaying: state.isPlaying,
+        updatedAt: now
+      };
     }
   }
 
@@ -840,24 +1020,30 @@
       <div class="content">
         <div class="top-bar">
           <div class="status-widget">
-            <span class="status-date">--/-- (-)</span>
+            <span class="status-date">--/--</span>
+            <span class="status-sep date-sep"></span>
             <span class="status-time">--:--</span>
-            <span class="status-sep first">·</span>
-            <span class="status-weather" title="點擊重新整理天氣">🌡️ 載入中</span>
+            <span class="status-sep">·</span>
+            <span class="status-weather">🌡️ --°C</span>
+            <span class="status-sep timer-sep">·</span>
+            <span class="status-timer">⏱ 00:00</span>
           </div>
-          <div class="mode-switch">
-            <button type="button" class="mini-chip" data-mode="full">封面</button>
-            <button type="button" class="mini-chip" data-mode="compact">精簡</button>
-            <button type="button" class="mini-chip" data-mode="bar">長條</button>
+          <div class="top-actions">
+            <div class="mode-switch">
+              <button type="button" class="mini-chip" data-mode="full">封面</button>
+              <button type="button" class="mini-chip" data-mode="compact">精簡</button>
+              <button type="button" class="mini-chip" data-mode="bar">長條</button>
+            </div>
+            <button type="button" class="gear-btn" title="Settings">${svgGear()}</button>
           </div>
         </div>
 
         <div class="cover-wrap">
           <img class="cover-img" alt="Album Cover" />
           <div class="hover-controls">
-            <button type="button" class="icon-btn ctrl-sm btn-prev" title="上一首">${svgPrev()}</button>
-            <button type="button" class="icon-btn ctrl-play btn-play" title="播放 / 暫停">${svgPlay()}</button>
-            <button type="button" class="icon-btn ctrl-sm btn-next" title="下一首">${svgNext()}</button>
+            <button type="button" class="icon-btn ctrl-sm btn-prev">${svgPrev()}</button>
+            <button type="button" class="icon-btn ctrl-play btn-play">${svgPlay()}</button>
+            <button type="button" class="icon-btn ctrl-sm btn-next">${svgNext()}</button>
           </div>
         </div>
 
@@ -865,22 +1051,55 @@
           <div class="meta-row">
             <img class="thumb-img" alt="Cover" />
             <div class="meta-text">
-              <div class="title" title="點擊返回 Spotify 分頁">讀取播放資訊中…</div>
+              <div class="title">—</div>
               <div class="artist">open.spotify.com</div>
             </div>
             <div class="inline-controls">
-              <button type="button" class="icon-btn ctrl-sm btn-prev" title="上一首">${svgPrev()}</button>
-              <button type="button" class="icon-btn ctrl-play btn-play" title="播放 / 暫停">${svgPlay()}</button>
-              <button type="button" class="icon-btn ctrl-sm btn-next" title="下一首">${svgNext()}</button>
+              <button type="button" class="icon-btn ctrl-sm btn-prev">${svgPrev()}</button>
+              <button type="button" class="icon-btn ctrl-play btn-play">${svgPlay()}</button>
+              <button type="button" class="icon-btn ctrl-sm btn-next">${svgNext()}</button>
             </div>
-            <button type="button" class="icon-btn like-btn" title="加入 / 移除收藏">${svgAdd()}</button>
+            <button type="button" class="icon-btn like-btn">${svgAdd()}</button>
           </div>
 
           <div class="progress-wrap">
             <span class="time pos-time">0:00</span>
-            <input class="seek" type="range" min="0" max="100" step="0.2" value="0" />
+            <input class="seek" type="range" min="0" max="100" step="0.1" value="0" />
             <span class="time right dur-time">0:00</span>
           </div>
+        </div>
+      </div>
+
+      <!-- 首次開啟語言選擇覆蓋層 -->
+      <div class="overlay first-lang-overlay">
+        <div class="dialog">
+          <h2>Language / 選擇語言</h2>
+          <p>Choose your language. You can change it anytime via the gear icon (⚙️).</p>
+          <div class="lang-grid">
+            <button type="button" class="dialog-btn first-lang-btn" data-lang="zh-TW">繁體中文</button>
+            <button type="button" class="dialog-btn first-lang-btn" data-lang="en">English</button>
+            <button type="button" class="dialog-btn first-lang-btn" data-lang="ja">日本語</button>
+            <button type="button" class="dialog-btn first-lang-btn" data-lang="ko">한국어</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 齒輪設定覆蓋層 -->
+      <div class="overlay settings-overlay">
+        <div class="dialog">
+          <h2 class="settings-title">設定</h2>
+          <p class="settings-lang-label">介面語言</p>
+          <div class="lang-grid">
+            <button type="button" class="dialog-btn lang-btn" data-lang="zh-TW">繁體中文</button>
+            <button type="button" class="dialog-btn lang-btn" data-lang="en">English</button>
+            <button type="button" class="dialog-btn lang-btn" data-lang="ja">日本語</button>
+            <button type="button" class="dialog-btn lang-btn" data-lang="ko">한국어</button>
+          </div>
+          <div class="dialog-row">
+            <button type="button" class="dialog-btn btn-refresh-weather">立即更新天氣</button>
+            <button type="button" class="dialog-btn btn-reset-timer">重置播放計時</button>
+          </div>
+          <button type="button" class="dialog-btn primary btn-settings-done">完成</button>
         </div>
       </div>
     `;
@@ -890,6 +1109,54 @@
 
     app.addEventListener("mouseenter", () => app.classList.add("hovered"));
     app.addEventListener("mouseleave", () => app.classList.remove("hovered"));
+
+    const firstLangOverlay = app.querySelector(".first-lang-overlay");
+    const settingsOverlay = app.querySelector(".settings-overlay");
+
+    if (!settings.language) {
+      firstLangOverlay.classList.add("open");
+    }
+
+    app.querySelectorAll(".first-lang-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await saveSettings({ language: btn.dataset.lang });
+        firstLangOverlay.classList.remove("open");
+        lastTrackSignature = "";
+        applyLanguageToPip();
+        syncFromSpotifyDOM();
+      });
+    });
+
+    const gearBtn = app.querySelector(".gear-btn");
+    gearBtn.addEventListener("click", () => {
+      settingsPopoverOpen = !settingsPopoverOpen;
+      settingsOverlay.classList.toggle("open", settingsPopoverOpen);
+    });
+
+    app.querySelector(".btn-settings-done").addEventListener("click", () => {
+      settingsPopoverOpen = false;
+      settingsOverlay.classList.remove("open");
+    });
+
+    app.querySelectorAll(".lang-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await saveSettings({ language: btn.dataset.lang });
+        lastTrackSignature = "";
+        applyLanguageToPip();
+        syncFromSpotifyDOM();
+      });
+    });
+
+    app.querySelector(".btn-refresh-weather").addEventListener("click", () => {
+      weatherText.textContent = `↻ ${t("refreshing")}`;
+      fetchWeatherIfNeeded(true);
+    });
+
+    app.querySelector(".btn-reset-timer").addEventListener("click", () => {
+      sessionPlayedMs = 0;
+      lastSessionTickAt = Date.now();
+      renderClockAndWeather();
+    });
 
     const modeChips = Array.from(app.querySelectorAll(".mini-chip"));
     modeChips.forEach((chip) => {
@@ -902,53 +1169,57 @@
 
     const weatherText = app.querySelector(".status-weather");
     weatherText.addEventListener("click", () => {
-      weatherText.textContent = "↻ 更新中…";
+      weatherText.textContent = `↻ ${t("refreshing")}`;
       fetchWeatherIfNeeded(true);
     });
 
     app.querySelectorAll(".btn-play").forEach((btn) => {
       btn.addEventListener("click", () => {
         clickControl(S().playPauseButton);
-        setTimeout(renderPipState, 120);
+        setTimeout(() => { syncFromSpotifyDOM(); renderSmoothProgress(); }, 120);
       });
     });
     app.querySelectorAll(".btn-prev").forEach((btn) => {
       btn.addEventListener("click", () => {
         clickControl(S().prevButton);
-        setTimeout(renderPipState, 220);
+        setTimeout(() => { syncFromSpotifyDOM(); renderSmoothProgress(); }, 220);
       });
     });
     app.querySelectorAll(".btn-next").forEach((btn) => {
       btn.addEventListener("click", () => {
         clickControl(S().nextButton);
-        setTimeout(renderPipState, 220);
+        setTimeout(() => { syncFromSpotifyDOM(); renderSmoothProgress(); }, 220);
       });
     });
 
     const likeBtn = app.querySelector(".like-btn");
     likeBtn.addEventListener("click", () => {
       clickControl(S().likeButton);
-      setTimeout(renderPipState, 180);
+      setTimeout(syncFromSpotifyDOM, 180);
     });
 
     const titleEl = app.querySelector(".title");
-    titleEl.addEventListener("click", () => {
-      window.focus();
-    });
+    titleEl.addEventListener("click", () => window.focus());
 
     const seek = app.querySelector(".seek");
-    seek.addEventListener("pointerdown", () => {
-      isSeeking = true;
-    });
+    seek.addEventListener("pointerdown", () => { isSeeking = true; });
     seek.addEventListener("input", () => {
       const val = Number(seek.value);
       seek.style.background = `linear-gradient(90deg, #1db954 ${val}%, rgba(255,255,255,0.24) ${val}%)`;
+      if (playbackAnchor.duration > 0) {
+        pipElements.posTime.textContent = formatTime((val / 100) * playbackAnchor.duration);
+      }
     });
     const finishSeek = () => {
       if (!isSeeking) return;
       isSeeking = false;
-      seekToRatio(Number(seek.value) / 100);
-      setTimeout(renderPipState, 150);
+      const ratio = Number(seek.value) / 100;
+      seekToRatio(ratio);
+      if (playbackAnchor.duration > 0) {
+        playbackAnchor.position = ratio * playbackAnchor.duration;
+        playbackAnchor.updatedAt = Date.now();
+      }
+      setTimeout(() => { syncFromSpotifyDOM(); renderSmoothProgress(); }, 150);
     };
     seek.addEventListener("pointerup", finishSeek);
     seek.addEventListener("change", finishSeek);
@@ -962,21 +1233,32 @@
       artist: app.querySelector(".artist"),
       likeBtn,
       playBtns: Array.from(app.querySelectorAll(".btn-play")),
+      prevBtns: Array.from(app.querySelectorAll(".btn-prev")),
+      nextBtns: Array.from(app.querySelectorAll(".btn-next")),
       seek,
       posTime: app.querySelector(".pos-time"),
       durTime: app.querySelector(".dur-time"),
       modeChips,
+      gearBtn,
       dateText: app.querySelector(".status-date"),
       timeText: app.querySelector(".status-time"),
-      weatherText
+      weatherText,
+      timerText: app.querySelector(".status-timer"),
+      langBtns: Array.from(app.querySelectorAll(".lang-btn")),
+      settingsTitle: app.querySelector(".settings-title"),
+      settingsLangLabel: app.querySelector(".settings-lang-label"),
+      btnRefreshWeather: app.querySelector(".btn-refresh-weather"),
+      btnResetTimer: app.querySelector(".btn-reset-timer"),
+      btnSettingsDone: app.querySelector(".btn-settings-done")
     };
 
     applyModeToPip(settings.mode, false);
+    applyLanguageToPip();
   }
 
   async function openPip() {
     if (!("documentPictureInPicture" in window)) {
-      alert("目前瀏覽器不支援 Document Picture-in-Picture API，請使用 Chrome 或 Edge 116 以上版本。");
+      alert(t("statusUnsupported"));
       return { ok: false, unsupported: true };
     }
 
@@ -994,9 +1276,13 @@
 
     pipWindow = win;
     lastTrackSignature = "";
+    settingsPopoverOpen = false;
+    sessionPlayedMs = 0;
+    lastSessionTickAt = Date.now();
+
     buildPipDOM(win);
-    renderPipState();
-    renderClockAndWeather();
+    syncFromSpotifyDOM();
+    renderSmoothProgress();
     fetchWeatherIfNeeded(false);
 
     win.addEventListener("resize", () => {
@@ -1013,23 +1299,28 @@
     });
 
     win.addEventListener("pagehide", () => {
-      clearInterval(syncTimer);
-      clearInterval(clockTimer);
+      clearInterval(domSyncTimer);
+      if (pipTickTimer) clearInterval(pipTickTimer);
       clearInterval(weatherTimer);
-      syncTimer = null;
-      clockTimer = null;
+      domSyncTimer = null;
+      pipTickTimer = null;
       weatherTimer = null;
       pipWindow = null;
       pipElements = null;
       updateLauncherButton();
     });
 
-    clearInterval(syncTimer);
-    clearInterval(clockTimer);
+    // DOM 狀態同步（每 1 秒校正）
+    clearInterval(domSyncTimer);
+    domSyncTimer = setInterval(syncFromSpotifyDOM, 1000);
+
+    // 播放進度條與計時器在 PiP 視窗本身每秒平滑更新（不受背景分頁節流影響）
+    if (pipTickTimer) clearInterval(pipTickTimer);
+    pipTickTimer = win.setInterval(renderSmoothProgress, 500);
+
+    // 天氣排程固定每 10 分鐘自動更新
     clearInterval(weatherTimer);
-    syncTimer = setInterval(renderPipState, 500);
-    clockTimer = setInterval(renderClockAndWeather, 1000 * 10);
-    weatherTimer = setInterval(() => fetchWeatherIfNeeded(true), WEATHER_TTL_MS);
+    weatherTimer = setInterval(() => fetchWeatherIfNeeded(true), WEATHER_INTERVAL_MS);
 
     updateLauncherButton();
     return { ok: true, open: true };
@@ -1039,7 +1330,7 @@
     const btn = document.getElementById("spotify-custom-pip-launcher");
     if (!btn) return;
     const isOpen = Boolean(pipWindow && !pipWindow.closed);
-    btn.textContent = isOpen ? "關閉置頂" : "置頂播放器";
+    btn.textContent = isOpen ? t("launcherClose") : t("launcherOpen");
     btn.style.background = isOpen ? "#2a2a2a" : "#1db954";
     btn.style.color = isOpen ? "#1db954" : "#0b0b0b";
     btn.style.borderColor = "#1db954";
@@ -1050,7 +1341,6 @@
     const btn = document.createElement("button");
     btn.id = "spotify-custom-pip-launcher";
     btn.type = "button";
-    btn.title = "開啟自訂大小且永遠置頂的 Spotify 迷你播放器";
     Object.assign(btn.style, {
       position: "fixed",
       right: "18px",
@@ -1096,6 +1386,8 @@
       if (msg.settings) {
         saveSettings(msg.settings).then(() => {
           applyModeToPip(settings.mode, true);
+          applyLanguageToPip();
+          syncFromSpotifyDOM();
           sendResponse({ ok: true });
         });
         return true;
@@ -1110,9 +1402,7 @@
         sendResponse({ ok: true, open: false });
         return true;
       }
-      if (msg.settings) {
-        saveSettings(msg.settings);
-      }
+      if (msg.settings) saveSettings(msg.settings);
       openPip()
         .then((res) => sendResponse(res))
         .catch(() => sendResponse({ ok: false, needGesture: true }));

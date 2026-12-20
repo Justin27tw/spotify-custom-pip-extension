@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Spotify 自訂置頂迷你播放器",
-  "version": "1.2.0",
-  "description": "免 API Key、免 Premium 限制。使用 Chrome Document Picture-in-Picture API 建立可自訂大小且永遠置頂的 Spotify 網頁版浮動播放器，並附帶即時日期時間與所在城市溫度。",
+  "version": "1.3.0",
+  "description": "免 API Key、免 Premium 限制。使用 Chrome Document Picture-in-Picture API 建立可自訂大小且永遠置頂的 Spotify 網頁版浮動播放器，支援繁中／英／日／韓語系、即時日期時間、每 10 分鐘自動更新天氣與播放計時器。",
   "permissions": [
     "storage",
     "tabs"
@@ -32,6 +32,7 @@
         "https://open.spotify.com/*"
       ],
       "js": [
+        "i18n.js",
         "selectors.js",
         "content.js"
       ],

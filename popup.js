@@ -1,12 +1,16 @@
 const DEFAULT_SETTINGS = {
-  width: 300,
-  height: 410,
+  width: 320,
+  height: 440,
   mode: "full",
-  rememberResize: true
+  rememberResize: true,
+  language: "zh-TW"
 };
 
 let currentMode = DEFAULT_SETTINGS.mode;
+let currentLang = DEFAULT_SETTINGS.language;
 let activeSpotifyTab = null;
+
+const t = (key) => window.spotifyPipT(currentLang, key);
 
 const elStatus = document.getElementById("status-banner");
 const elWidth = document.getElementById("input-width");
@@ -14,8 +18,33 @@ const elHeight = document.getElementById("input-height");
 const elRemember = document.getElementById("remember-resize");
 const elSave = document.getElementById("btn-save");
 const elOpen = document.getElementById("btn-open");
-const modeBtns = Array.from(document.querySelectorAll(".mode-btn"));
+const modeBtns = Array.from(document.querySelectorAll(".mode-btn[data-mode]"));
+const langBtns = Array.from(document.querySelectorAll(".lang-btn[data-lang]"));
 const presetBtns = Array.from(document.querySelectorAll(".preset-btn"));
+
+function applyPopupLanguage(lang) {
+  currentLang = lang || "zh-TW";
+  langBtns.forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.lang === currentLang);
+  });
+
+  document.getElementById("popup-title").textContent = t("popupTitle");
+  document.getElementById("popup-subtitle").textContent = t("popupSubtitle");
+  document.getElementById("lang-label").textContent = t("langLabel");
+  document.getElementById("mode-label").textContent = t("modeLabel");
+  document.getElementById("mode-full-btn").textContent = t("modeFullLong");
+  document.getElementById("mode-compact-btn").textContent = t("modeCompactLong");
+  document.getElementById("mode-bar-btn").textContent = t("modeBarLong");
+  document.getElementById("preset-square").textContent = t("presetSquare");
+  document.getElementById("preset-compact").textContent = t("presetCompact");
+  document.getElementById("preset-bar").textContent = t("presetBar");
+  document.getElementById("size-label").textContent = t("sizeLabel");
+  document.getElementById("label-width").textContent = t("width");
+  document.getElementById("label-height").textContent = t("height");
+  document.getElementById("label-remember").textContent = t("rememberResize");
+  elSave.textContent = t("saveBtn");
+  document.getElementById("tip-text").textContent = t("tipText");
+}
 
 function setModeUI(mode) {
   currentMode = mode;
@@ -35,7 +64,8 @@ function readSettingsFromUI() {
     width: clamp(elWidth.value, 200, 900, DEFAULT_SETTINGS.width),
     height: clamp(elHeight.value, 76, 900, DEFAULT_SETTINGS.height),
     mode: currentMode,
-    rememberResize: elRemember.checked
+    rememberResize: elRemember.checked,
+    language: currentLang
   };
 }
 
@@ -67,12 +97,14 @@ async function init() {
   elWidth.value = settings.width;
   elHeight.value = settings.height;
   elRemember.checked = Boolean(settings.rememberResize);
+  applyPopupLanguage(settings.language || "zh-TW");
   setModeUI(settings.mode);
+  setBanner(t("statusChecking"));
 
   activeSpotifyTab = await findSpotifyTab();
   if (!activeSpotifyTab) {
-    setBanner("尚未偵測到 open.spotify.com 分頁，請先開啟 Spotify 網頁版。", "warn");
-    elOpen.textContent = "開啟 Spotify 網頁版";
+    setBanner(t("statusNoTab"), "warn");
+    elOpen.textContent = t("openSpotifyBtn");
     return;
   }
 
@@ -80,19 +112,36 @@ async function init() {
     const res = await chrome.tabs.sendMessage(activeSpotifyTab.id, { type: "PIP_GET_STATUS" });
     if (res && res.ok) {
       if (!res.supported) {
-        setBanner("目前瀏覽器不支援 Document PiP API（需 Chrome / Edge 116+）。", "warn");
+        setBanner(t("statusUnsupported"), "warn");
+        elOpen.textContent = t("openBtn");
       } else if (res.open) {
-        setBanner("置頂迷你播放器正在執行中，調整設定後會即時套用。", "ok");
-        elOpen.textContent = "關閉置頂視窗";
+        setBanner(t("statusOpen"), "ok");
+        elOpen.textContent = t("closeBtn");
       } else {
-        setBanner("已連線至 Spotify 網頁版分頁，可立即開啟置頂視窗。", "ok");
-        elOpen.textContent = "開啟置頂視窗";
+        setBanner(t("statusReady"), "ok");
+        elOpen.textContent = t("openBtn");
       }
     }
   } catch (_) {
-    setBanner("已找到 Spotify 分頁，若剛安裝擴充功能請先重新整理 Spotify 頁面。", "warn");
+    setBanner(t("statusReload"), "warn");
+    elOpen.textContent = t("openBtn");
   }
 }
+
+langBtns.forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    applyPopupLanguage(btn.dataset.lang);
+    const settings = await saveSettings();
+    if (activeSpotifyTab) {
+      try {
+        await chrome.tabs.sendMessage(activeSpotifyTab.id, {
+          type: "PIP_APPLY_SETTINGS",
+          settings
+        });
+      } catch (_) {}
+    }
+  });
+});
 
 modeBtns.forEach((btn) => {
   btn.addEventListener("click", () => setModeUI(btn.dataset.mode));
@@ -108,16 +157,14 @@ presetBtns.forEach((btn) => {
 
 elSave.addEventListener("click", async () => {
   const settings = await saveSettings();
-  setBanner(`已儲存設定：${settings.width} × ${settings.height} px`, "ok");
+  setBanner(`${t("statusSaved")}${settings.width} × ${settings.height} px`, "ok");
   if (activeSpotifyTab) {
     try {
       await chrome.tabs.sendMessage(activeSpotifyTab.id, {
         type: "PIP_APPLY_SETTINGS",
         settings
       });
-    } catch (_) {
-      // 忽略尚未載入 content script 的情況
-    }
+    } catch (_) {}
   }
 });
 
@@ -136,12 +183,12 @@ elOpen.addEventListener("click", async () => {
     });
     if (res && res.needGesture) {
       await chrome.tabs.update(activeSpotifyTab.id, { active: true });
-      setBanner("已為你切到 Spotify 分頁，請點擊右下角的「置頂」按鈕開啟視窗。", "warn");
+      setBanner(t("tipText"), "warn");
       return;
     }
     window.close();
   } catch (_) {
-    setBanner("請先重新整理 open.spotify.com 分頁後再試一次。", "warn");
+    setBanner(t("statusReload"), "warn");
   }
 });
 

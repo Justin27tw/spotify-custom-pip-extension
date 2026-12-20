@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Spotify 自訂置頂迷你播放器</title>
+  <title>Spotify PiP Player</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -11,46 +11,56 @@
     <header class="header">
       <div class="logo-dot"></div>
       <div>
-        <h1>Spotify 置頂播放器</h1>
-        <p class="subtitle">免 API Key · Document PiP 視窗</p>
+        <h1 id="popup-title">Spotify 置頂播放器</h1>
+        <p id="popup-subtitle" class="subtitle">免 API Key · Document PiP 視窗</p>
       </div>
     </header>
 
     <div id="status-banner" class="status-banner">檢查 Spotify 分頁中…</div>
 
     <section class="section">
-      <label class="section-label">顯示模式</label>
-      <div class="mode-group">
-        <button type="button" class="mode-btn" data-mode="full">完整封面</button>
-        <button type="button" class="mode-btn" data-mode="compact">精簡卡片</button>
-        <button type="button" class="mode-btn" data-mode="bar">迷你長條</button>
+      <label id="lang-label" class="section-label">介面語言</label>
+      <div class="mode-group" style="grid-template-columns: repeat(4, 1fr);">
+        <button type="button" class="lang-btn mode-btn" data-lang="zh-TW">繁中</button>
+        <button type="button" class="lang-btn mode-btn" data-lang="en">EN</button>
+        <button type="button" class="lang-btn mode-btn" data-lang="ja">日本語</button>
+        <button type="button" class="lang-btn mode-btn" data-lang="ko">한국어</button>
       </div>
     </section>
 
     <section class="section">
-      <label class="section-label">自訂視窗大小（px）</label>
+      <label id="mode-label" class="section-label">顯示模式</label>
+      <div class="mode-group">
+        <button type="button" class="mode-btn" data-mode="full" id="mode-full-btn">完整封面</button>
+        <button type="button" class="mode-btn" data-mode="compact" id="mode-compact-btn">精簡卡片</button>
+        <button type="button" class="mode-btn" data-mode="bar" id="mode-bar-btn">迷你長條</button>
+      </div>
+    </section>
+
+    <section class="section">
+      <label id="size-label" class="section-label">自訂視窗大小（px）</label>
       <div class="size-row">
         <div class="input-group">
-          <span>寬度</span>
-          <input id="input-width" type="number" min="200" max="900" step="10" value="300" />
+          <span id="label-width">寬度</span>
+          <input id="input-width" type="number" min="200" max="900" step="10" value="320" />
         </div>
         <span class="times">×</span>
         <div class="input-group">
-          <span>高度</span>
-          <input id="input-height" type="number" min="76" max="900" step="10" value="410" />
+          <span id="label-height">高度</span>
+          <input id="input-height" type="number" min="76" max="900" step="10" value="440" />
         </div>
       </div>
       <div class="preset-row">
-        <button type="button" class="preset-btn" data-w="300" data-h="410" data-m="full">方形封面</button>
-        <button type="button" class="preset-btn" data-w="340" data-h="140" data-m="compact">精簡卡片</button>
-        <button type="button" class="preset-btn" data-w="380" data-h="88" data-m="bar">迷你長條</button>
+        <button type="button" class="preset-btn" data-w="320" data-h="440" data-m="full" id="preset-square">方形封面</button>
+        <button type="button" class="preset-btn" data-w="380" data-h="175" data-m="compact" id="preset-compact">精簡卡片</button>
+        <button type="button" class="preset-btn" data-w="460" data-h="116" data-m="bar" id="preset-bar">迷你長條</button>
       </div>
     </section>
 
     <section class="section checkbox-row">
       <label>
         <input id="remember-resize" type="checkbox" checked />
-        <span>自動記住最後拖曳的視窗大小</span>
+        <span id="label-remember">自動記住最後拖曳的視窗大小</span>
       </label>
     </section>
 
@@ -59,11 +69,9 @@
       <button id="btn-open" type="button" class="btn-primary">開啟置頂視窗</button>
     </div>
 
-    <p class="tip">
-      小提示：因 Chrome 安全限制，若從這裡點擊無法直接彈出視窗，請點 Spotify 網頁右下角的
-      <strong>「置頂」綠色按鈕</strong> 開啟。
-    </p>
+    <p id="tip-text" class="tip"></p>
   </div>
+  <script src="i18n.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

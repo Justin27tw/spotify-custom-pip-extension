@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spotify 自訂置頂迷你播放器</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="card">
+    <header class="header">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>Spotify 置頂播放器</h1>
+        <p class="subtitle">免 API Key · Document PiP 視窗</p>
+      </div>
+    </header>
+
+    <div id="status-banner" class="status-banner">檢查 Spotify 分頁中…</div>
+
+    <section class="section">
+      <label class="section-label">顯示模式</label>
+      <div class="mode-group">
+        <button type="button" class="mode-btn" data-mode="full">完整封面</button>
+        <button type="button" class="mode-btn" data-mode="compact">精簡卡片</button>
+        <button type="button" class="mode-btn" data-mode="bar">迷你長條</button>
+      </div>
+    </section>
+
+    <section class="section">
+      <label class="section-label">自訂視窗大小（px）</label>
+      <div class="size-row">
+        <div class="input-group">
+          <span>寬度</span>
+          <input id="input-width" type="number" min="200" max="900" step="10" value="300" />
+        </div>
+        <span class="times">×</span>
+        <div class="input-group">
+          <span>高度</span>
+          <input id="input-height" type="number" min="76" max="900" step="10" value="410" />
+        </div>
+      </div>
+      <div class="preset-row">
+        <button type="button" class="preset-btn" data-w="300" data-h="410" data-m="full">方形封面</button>
+        <button type="button" class="preset-btn" data-w="340" data-h="140" data-m="compact">精簡卡片</button>
+        <button type="button" class="preset-btn" data-w="380" data-h="88" data-m="bar">迷你長條</button>
+      </div>
+    </section>
+
+    <section class="section checkbox-row">
+      <label>
+        <input id="remember-resize" type="checkbox" checked />
+        <span>自動記住最後拖曳的視窗大小</span>
+      </label>
+    </section>
+
+    <div class="actions">
+      <button id="btn-save" type="button" class="btn-secondary">儲存設定</button>
+      <button id="btn-open" type="button" class="btn-primary">開啟置頂視窗</button>
+    </div>
+
+    <p class="tip">
+      小提示：因 Chrome 安全限制，若從這裡點擊無法直接彈出視窗，請點 Spotify 網頁右下角的
+      <strong>「置頂」綠色按鈕</strong> 開啟。
+    </p>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,9 +1,8 @@
 /**
- * Spotify 自訂置頂迷你播放器 - Content Script (v1.1.0)
- * 修正重點：
- * 1. 所有模式（封面 / 精簡 / 長條）皆常駐顯示右上角模式切換列，避免切到長條後變不回去。
- * 2. 強化歌曲資訊讀取：結合 MediaSession API + 多組 DOM 選擇器 + document.title 解析。
- * 3. 長條模式新增迷你封面縮圖並優化排版比例。
+ * Spotify 自訂置頂迷你播放器 - Content Script (v1.2.0)
+ * 新增功能：
+ * - 播放器旁新增精簡的「即時日期時間＋所在城市溫度」顯示區塊（免 API Key）。
+ * - 透過 GeoJS IP 定位取得目前城市（失敗則備援台北），再以 Open-Meteo 取得即時氣溫與天氣圖示，快取 15 分鐘。
  */
 (() => {
   if (window.__SPOTIFY_CUSTOM_PIP_LOADED__) return;
@@ -17,18 +16,25 @@
   };
 
   const MODE_DEFAULT_SIZES = {
-    full: { width: 300, height: 410 },
-    compact: { width: 340, height: 164 },
-    bar: { width: 400, height: 108 }
+    full: { width: 300, height: 424 },
+    compact: { width: 360, height: 170 },
+    bar: { width: 440, height: 112 }
   };
+
+  const WEATHER_CACHE_KEY = "spotifyPipWeatherCache";
+  const WEATHER_TTL_MS = 15 * 60 * 1000;
+  const WEEKDAYS_ZH = ["日", "一", "二", "三", "四", "五", "六"];
 
   let settings = { ...DEFAULT_SETTINGS };
   let pipWindow = null;
   let syncTimer = null;
+  let clockTimer = null;
+  let weatherTimer = null;
   let resizeSaveTimer = null;
   let isSeeking = false;
   let lastTrackSignature = "";
   let pipElements = null;
+  let weatherState = { city: "定位中", temp: null, icon: "🌡️" };
 
   const S = () => window.SPOTIFY_PIP_SELECTORS;
   const Q = (list, root) => window.spotifyPipQuery(list, root);
@@ -50,6 +56,127 @@
       await chrome.storage.local.set({ spotifyPipSettings: settings });
     } catch (_) {
       // 忽略 storage 寫入失敗
+    }
+  }
+
+  function weatherCodeToIcon(code) {
+    if (code === 0) return "☀️";
+    if (code === 1 || code === 2) return "🌤️";
+    if (code === 3) return "☁️";
+    if (code === 45 || code === 48) return "🌫️";
+    if (code >= 51 && code <= 67) return "🌧️";
+    if (code >= 71 && code <= 77) return "❄️";
+    if (code >= 80 && code <= 82) return "🌦️";
+    if (code >= 95) return "⛈️";
+    return "🌡️";
+  }
+
+  function formatCityName(rawCity, region) {
+    const cityMap = {
+      Taipei: "台北",
+      "Taipei City": "台北",
+      "New Taipei": "新北",
+      "New Taipei City": "新北",
+      Taoyuan: "桃園",
+      Taichung: "台中",
+      Tainan: "台南",
+      Kaohsiung: "高雄",
+      Hsinchu: "新竹",
+      Keelung: "基隆",
+      Chiayi: "嘉義",
+      Hualien: "花蓮",
+      Yilan: "宜蘭",
+      Tokyo: "東京",
+      Osaka: "大阪",
+      Seoul: "首爾"
+    };
+    const key = (rawCity || "").trim();
+    if (cityMap[key]) return cityMap[key];
+    const rKey = (region || "").trim();
+    if (cityMap[rKey]) return cityMap[rKey];
+    return key || rKey || "台北";
+  }
+
+  async function fetchWeatherIfNeeded(force = false) {
+    try {
+      if (!force) {
+        const cached = await chrome.storage.local.get(WEATHER_CACHE_KEY);
+        const item = cached && cached[WEATHER_CACHE_KEY];
+        if (item && Date.now() - item.updatedAt < WEATHER_TTL_MS) {
+          weatherState = item.data;
+          renderClockAndWeather();
+          return;
+        }
+      }
+    } catch (_) {
+      // 忽略快取讀取失敗
+    }
+
+    let lat = 25.033;
+    let lon = 121.5654;
+    let city = "台北";
+
+    try {
+      const geoRes = await fetch("https://get.geojs.io/v1/ip/geo.json");
+      if (geoRes.ok) {
+        const geo = await geoRes.json();
+        const parsedLat = parseFloat(geo.latitude);
+        const parsedLon = parseFloat(geo.longitude);
+        if (Number.isFinite(parsedLat) && Number.isFinite(parsedLon)) {
+          lat = parsedLat;
+          lon = parsedLon;
+        }
+        city = formatCityName(geo.city, geo.region);
+      }
+    } catch (_) {
+      // 若 IP 定位失敗則備援台北市座標
+    }
+
+    try {
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code&timezone=auto`;
+      const res = await fetch(url);
+      if (res.ok) {
+        const json = await res.json();
+        const current = json.current || {};
+        const temp =
+          typeof current.temperature_2m === "number"
+            ? Math.round(current.temperature_2m)
+            : null;
+        const icon = weatherCodeToIcon(current.weather_code);
+        weatherState = { city, temp, icon };
+        try {
+          await chrome.storage.local.set({
+            [WEATHER_CACHE_KEY]: { updatedAt: Date.now(), data: weatherState }
+          });
+        } catch (_) {
+          // 忽略寫入快取失敗
+        }
+      }
+    } catch (_) {
+      weatherState = { city, temp: null, icon: "🌡️" };
+    }
+
+    renderClockAndWeather();
+  }
+
+  function renderClockAndWeather() {
+    if (!pipWindow || pipWindow.closed || !pipElements) return;
+    const now = new Date();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const wd = WEEKDAYS_ZH[now.getDay()];
+    const hh = String(now.getHours()).padStart(2, "0");
+    const min = String(now.getMinutes()).padStart(2, "0");
+
+    pipElements.dateText.textContent = `${mm}/${dd} (${wd})`;
+    pipElements.timeText.textContent = `${hh}:${min}`;
+
+    if (weatherState.temp !== null) {
+      pipElements.weatherText.textContent = `${weatherState.icon} ${weatherState.city} ${weatherState.temp}°C`;
+      pipElements.weatherText.title = `${weatherState.city}目前氣溫 ${weatherState.temp}°C（點擊重新整理）`;
+    } else {
+      pipElements.weatherText.textContent = `${weatherState.icon} ${weatherState.city} --°C`;
+      pipElements.weatherText.title = "暫時無法取得氣溫，點擊重試";
     }
   }
 
@@ -78,9 +205,7 @@
   function parseDocumentTitle() {
     const raw = (document.title || "").trim();
     if (!raw) return null;
-    // 排除預設首頁標題
     if (/^spotify(\s*[–-]\s*web player.*)?$/i.test(raw)) return null;
-    // Spotify 播放時標題通常為「歌名 • 歌手」或「歌名 · 歌手」
     const separators = [" • ", " · ", " - "];
     for (const sep of separators) {
       if (raw.includes(sep)) {
@@ -99,7 +224,6 @@
       if (!meta) return null;
       let cover = "";
       if (Array.isArray(meta.artwork) && meta.artwork.length > 0) {
-        // 挑選解析度最高的一張封面
         const sorted = [...meta.artwork].sort((a, b) => {
           const aw = parseInt((a.sizes || "0").split("x")[0], 10) || 0;
           const bw = parseInt((b.sizes || "0").split("x")[0], 10) || 0;
@@ -133,7 +257,6 @@
       return true;
     }
 
-    // 檢查按鈕內 SVG 是否為 Spotify 綠（代表已收藏勾勾）
     const svg = likeBtn.querySelector("svg");
     if (svg) {
       const color = getComputedStyle(svg).color || "";
@@ -163,7 +286,6 @@
     const ms = getMediaSessionInfo();
     const dt = parseDocumentTitle();
 
-    // 三層備援讀取：DOM -> MediaSession -> document.title
     const domTitle = titleEl ? titleEl.textContent.trim() : "";
     const domArtist = artistEl ? artistEl.textContent.trim() : "";
     const domCover = coverEl ? upgradeCoverUrl(coverEl.currentSrc || coverEl.src || "") : "";
@@ -282,7 +404,7 @@
       .shade {
         position: absolute;
         inset: 0;
-        background: linear-gradient(180deg, rgba(18,18,18,0.22) 0%, rgba(18,18,18,0.82) 72%, rgba(14,14,14,0.96) 100%);
+        background: linear-gradient(180deg, rgba(18,18,18,0.25) 0%, rgba(18,18,18,0.82) 72%, rgba(14,14,14,0.96) 100%);
         pointer-events: none;
         z-index: 1;
       }
@@ -294,43 +416,63 @@
         display: flex;
         flex-direction: column;
         justify-content: space-between;
-        padding: 10px 12px;
+        padding: 9px 11px 10px;
         gap: 8px;
       }
 
-      /* 所有模式皆保留右上角模式切換列，永遠不會「變不回去」 */
+      /* 頂部列：左側日期時間＋城市溫度，右側模式切換按鈕（所有模式皆常駐） */
       .top-bar {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        font-size: 11px;
-        color: rgba(255,255,255,0.72);
+        gap: 6px;
         flex-shrink: 0;
-        gap: 8px;
+        min-height: 22px;
       }
-      .brand {
-        display: flex;
+      .status-widget {
+        display: inline-flex;
         align-items: center;
         gap: 6px;
-        font-weight: 600;
-        letter-spacing: 0.2px;
-        min-width: 0;
+        padding: 3px 8px;
+        border-radius: 999px;
+        background: rgba(0, 0, 0, 0.42);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        backdrop-filter: blur(8px);
+        font-size: 10.5px;
+        line-height: 1.25;
+        color: rgba(255, 255, 255, 0.92);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        min-width: 0;
+        font-variant-numeric: tabular-nums;
       }
-      .brand-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: #1db954;
-        flex-shrink: 0;
+      .status-date {
+        color: rgba(255, 255, 255, 0.72);
       }
+      .status-time {
+        font-weight: 700;
+        color: #ffffff;
+      }
+      .status-sep {
+        color: rgba(255, 255, 255, 0.32);
+      }
+      .status-weather {
+        color: #a7f3c2;
+        font-weight: 600;
+        cursor: pointer;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .status-weather:hover {
+        color: #ffffff;
+      }
+
       .mode-switch {
         display: flex;
         gap: 4px;
         flex-shrink: 0;
-        opacity: 0.68;
+        opacity: 0.72;
         transition: opacity 0.18s ease;
       }
       .app.hovered .mode-switch,
@@ -342,7 +484,7 @@
         background: rgba(0,0,0,0.48);
         color: #f0f0f0;
         border-radius: 999px;
-        padding: 2px 8px;
+        padding: 2px 7px;
         font-size: 10px;
         line-height: 1.4;
         cursor: pointer;
@@ -353,7 +495,7 @@
       }
       .mini-chip.active {
         border-color: #1db954;
-        background: rgba(29, 185, 84, 0.2);
+        background: rgba(29, 185, 84, 0.22);
         color: #4bf088;
         font-weight: 600;
       }
@@ -452,7 +594,7 @@
         flex: 1;
       }
       .title {
-        font-size: 16px;
+        font-size: 15px;
         font-weight: 700;
         line-height: 1.25;
         white-space: nowrap;
@@ -515,13 +657,23 @@
       .inline-controls {
         display: none;
         align-items: center;
-        gap: 6px;
+        gap: 5px;
         flex-shrink: 0;
+      }
+
+      /* 視窗極窄時自動隱藏星期，避免擠壓模式切換鈕 */
+      @media (max-width: 310px) {
+        .status-date {
+          display: none;
+        }
+        .status-sep.first {
+          display: none;
+        }
       }
 
       /* 精簡卡片模式 */
       .app.mode-compact .content {
-        padding: 10px 12px;
+        padding: 9px 11px;
         justify-content: space-between;
         gap: 6px;
       }
@@ -543,20 +695,14 @@
         height: 28px;
       }
 
-      /* 迷你長條模式（保留 top-bar 的切換按鈕！） */
+      /* 迷你長條模式 */
       .app.mode-bar .content {
-        padding: 7px 10px 9px;
+        padding: 7px 10px 8px;
         justify-content: center;
         gap: 6px;
       }
       .app.mode-bar .cover-wrap,
       .app.mode-bar .progress-wrap {
-        display: none;
-      }
-      .app.mode-bar .top-bar {
-        justify-content: flex-end;
-      }
-      .app.mode-bar .brand {
         display: none;
       }
       .app.mode-bar .thumb-img {
@@ -625,7 +771,7 @@
         try {
           pipWindow.resizeTo(preset.width, preset.height);
         } catch (_) {
-          // 部分瀏覽器環境可能限制程式調整 PiP 視窗大小
+          // 忽略瀏覽器限制
         }
       }
     }
@@ -693,7 +839,12 @@
       <div class="shade"></div>
       <div class="content">
         <div class="top-bar">
-          <div class="brand"><span class="brand-dot"></span><span>open.spotify.com</span></div>
+          <div class="status-widget">
+            <span class="status-date">--/-- (-)</span>
+            <span class="status-time">--:--</span>
+            <span class="status-sep first">·</span>
+            <span class="status-weather" title="點擊重新整理天氣">🌡️ 載入中</span>
+          </div>
           <div class="mode-switch">
             <button type="button" class="mini-chip" data-mode="full">封面</button>
             <button type="button" class="mini-chip" data-mode="compact">精簡</button>
@@ -747,6 +898,12 @@
         await saveSettings({ mode });
         applyModeToPip(mode, true);
       });
+    });
+
+    const weatherText = app.querySelector(".status-weather");
+    weatherText.addEventListener("click", () => {
+      weatherText.textContent = "↻ 更新中…";
+      fetchWeatherIfNeeded(true);
     });
 
     app.querySelectorAll(".btn-play").forEach((btn) => {
@@ -808,7 +965,10 @@
       seek,
       posTime: app.querySelector(".pos-time"),
       durTime: app.querySelector(".dur-time"),
-      modeChips
+      modeChips,
+      dateText: app.querySelector(".status-date"),
+      timeText: app.querySelector(".status-time"),
+      weatherText
     };
 
     applyModeToPip(settings.mode, false);
@@ -836,6 +996,8 @@
     lastTrackSignature = "";
     buildPipDOM(win);
     renderPipState();
+    renderClockAndWeather();
+    fetchWeatherIfNeeded(false);
 
     win.addEventListener("resize", () => {
       if (!settings.rememberResize) return;
@@ -852,14 +1014,23 @@
 
     win.addEventListener("pagehide", () => {
       clearInterval(syncTimer);
+      clearInterval(clockTimer);
+      clearInterval(weatherTimer);
       syncTimer = null;
+      clockTimer = null;
+      weatherTimer = null;
       pipWindow = null;
       pipElements = null;
       updateLauncherButton();
     });
 
     clearInterval(syncTimer);
+    clearInterval(clockTimer);
+    clearInterval(weatherTimer);
     syncTimer = setInterval(renderPipState, 500);
+    clockTimer = setInterval(renderClockAndWeather, 1000 * 10);
+    weatherTimer = setInterval(() => fetchWeatherIfNeeded(true), WEATHER_TTL_MS);
+
     updateLauncherButton();
     return { ok: true, open: true };
   }

@@ -1,6 +1,9 @@
 /**
- * Spotify 自訂置頂迷你播放器 - Content Script
- * 使用 Chrome Document Picture-in-Picture API（免 API Key、免 Premium）
+ * Spotify 自訂置頂迷你播放器 - Content Script (v1.1.0)
+ * 修正重點：
+ * 1. 所有模式（封面 / 精簡 / 長條）皆常駐顯示右上角模式切換列，避免切到長條後變不回去。
+ * 2. 強化歌曲資訊讀取：結合 MediaSession API + 多組 DOM 選擇器 + document.title 解析。
+ * 3. 長條模式新增迷你封面縮圖並優化排版比例。
  */
 (() => {
   if (window.__SPOTIFY_CUSTOM_PIP_LOADED__) return;
@@ -11,6 +14,12 @@
     height: 410,
     mode: "full", // full | compact | bar
     rememberResize: true
+  };
+
+  const MODE_DEFAULT_SIZES = {
+    full: { width: 300, height: 410 },
+    compact: { width: 340, height: 164 },
+    bar: { width: 400, height: 108 }
   };
 
   let settings = { ...DEFAULT_SETTINGS };
@@ -63,8 +72,82 @@
 
   function upgradeCoverUrl(src) {
     if (!src) return "";
-    // 嘗試將 Spotify 小縮圖換成較高解析度的封面（640x640）
     return src.replace(/ab67616d00004851/, "ab67616d0000b273");
+  }
+
+  function parseDocumentTitle() {
+    const raw = (document.title || "").trim();
+    if (!raw) return null;
+    // 排除預設首頁標題
+    if (/^spotify(\s*[–-]\s*web player.*)?$/i.test(raw)) return null;
+    // Spotify 播放時標題通常為「歌名 • 歌手」或「歌名 · 歌手」
+    const separators = [" • ", " · ", " - "];
+    for (const sep of separators) {
+      if (raw.includes(sep)) {
+        const idx = raw.indexOf(sep);
+        const title = raw.slice(0, idx).trim();
+        const artist = raw.slice(idx + sep.length).trim();
+        if (title) return { title, artist: artist || "" };
+      }
+    }
+    return null;
+  }
+
+  function getMediaSessionInfo() {
+    try {
+      const meta = navigator.mediaSession && navigator.mediaSession.metadata;
+      if (!meta) return null;
+      let cover = "";
+      if (Array.isArray(meta.artwork) && meta.artwork.length > 0) {
+        // 挑選解析度最高的一張封面
+        const sorted = [...meta.artwork].sort((a, b) => {
+          const aw = parseInt((a.sizes || "0").split("x")[0], 10) || 0;
+          const bw = parseInt((b.sizes || "0").split("x")[0], 10) || 0;
+          return bw - aw;
+        });
+        cover = sorted[0].src || "";
+      }
+      return {
+        title: (meta.title || "").trim(),
+        artist: (meta.artist || "").trim(),
+        cover
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function detectIsLiked(likeBtn) {
+    if (!likeBtn) return false;
+    const ariaChecked = likeBtn.getAttribute("aria-checked");
+    const ariaPressed = likeBtn.getAttribute("aria-pressed");
+    if (ariaChecked === "true" || ariaPressed === "true") return true;
+
+    const ariaLabel = (likeBtn.getAttribute("aria-label") || "").toLowerCase();
+    if (
+      ariaLabel.includes("remove") ||
+      ariaLabel.includes("移除") ||
+      ariaLabel.includes("unlike") ||
+      ariaLabel.includes("取消")
+    ) {
+      return true;
+    }
+
+    // 檢查按鈕內 SVG 是否為 Spotify 綠（代表已收藏勾勾）
+    const svg = likeBtn.querySelector("svg");
+    if (svg) {
+      const color = getComputedStyle(svg).color || "";
+      const fill = getComputedStyle(svg).fill || "";
+      if (
+        color.includes("29, 185, 84") ||
+        color.includes("30, 215, 96") ||
+        fill.includes("29, 185, 84") ||
+        fill.includes("30, 215, 96")
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function getPlayerState() {
@@ -77,25 +160,26 @@
     const posEl = Q(S().positionText);
     const durEl = Q(S().durationText);
 
-    const title = titleEl ? titleEl.textContent.trim() : "尚未播放音樂";
-    const artist = artistEl ? artistEl.textContent.trim() : "open.spotify.com";
-    const cover = coverEl ? upgradeCoverUrl(coverEl.currentSrc || coverEl.src || "") : "";
+    const ms = getMediaSessionInfo();
+    const dt = parseDocumentTitle();
 
-    let isLiked = false;
-    if (likeBtn) {
-      const ariaChecked = likeBtn.getAttribute("aria-checked");
-      const ariaLabel = (likeBtn.getAttribute("aria-label") || "").toLowerCase();
-      if (ariaChecked === "true") {
-        isLiked = true;
-      } else if (ariaLabel.includes("remove") || ariaLabel.includes("移除")) {
-        isLiked = true;
-      }
-    }
+    // 三層備援讀取：DOM -> MediaSession -> document.title
+    const domTitle = titleEl ? titleEl.textContent.trim() : "";
+    const domArtist = artistEl ? artistEl.textContent.trim() : "";
+    const domCover = coverEl ? upgradeCoverUrl(coverEl.currentSrc || coverEl.src || "") : "";
+
+    const title = domTitle || (ms && ms.title) || (dt && dt.title) || "尚未播放音樂";
+    const artist = domArtist || (ms && ms.artist) || (dt && dt.artist) || "open.spotify.com";
+    const cover = domCover || (ms && upgradeCoverUrl(ms.cover)) || "";
+
+    const isLiked = detectIsLiked(likeBtn);
 
     let isPlaying = false;
     if (playPauseBtn) {
       const label = (playPauseBtn.getAttribute("aria-label") || "").toLowerCase();
       isPlaying = label.includes("pause") || label.includes("暫停");
+    } else if (navigator.mediaSession) {
+      isPlaying = navigator.mediaSession.playbackState === "playing";
     }
 
     let position = 0;
@@ -104,17 +188,12 @@
       const val = Number(progressInput.value);
       const max = Number(progressInput.max);
       if (Number.isFinite(val) && Number.isFinite(max) && max > 0) {
-        // Spotify 網頁版 range 通常以毫秒為單位
         position = max > 10000 ? val / 1000 : val;
         duration = max > 10000 ? max / 1000 : max;
       }
     }
-    if (!duration && durEl) {
-      duration = parseTimeText(durEl.textContent);
-    }
-    if (!position && posEl) {
-      position = parseTimeText(posEl.textContent);
-    }
+    if (!duration && durEl) duration = parseTimeText(durEl.textContent);
+    if (!position && posEl) position = parseTimeText(posEl.textContent);
 
     return {
       title,
@@ -153,7 +232,6 @@
       return;
     }
 
-    // 備援方案：直接模擬點擊進度條容器
     const container = Q(S().progressBarContainer);
     if (container) {
       const rect = container.getBoundingClientRect();
@@ -204,7 +282,7 @@
       .shade {
         position: absolute;
         inset: 0;
-        background: linear-gradient(180deg, rgba(18,18,18,0.18) 0%, rgba(18,18,18,0.82) 72%, rgba(14,14,14,0.96) 100%);
+        background: linear-gradient(180deg, rgba(18,18,18,0.22) 0%, rgba(18,18,18,0.82) 72%, rgba(14,14,14,0.96) 100%);
         pointer-events: none;
         z-index: 1;
       }
@@ -216,9 +294,11 @@
         display: flex;
         flex-direction: column;
         justify-content: space-between;
-        padding: 12px;
-        gap: 10px;
+        padding: 10px 12px;
+        gap: 8px;
       }
+
+      /* 所有模式皆保留右上角模式切換列，永遠不會「變不回去」 */
       .top-bar {
         display: flex;
         align-items: center;
@@ -226,6 +306,7 @@
         font-size: 11px;
         color: rgba(255,255,255,0.72);
         flex-shrink: 0;
+        gap: 8px;
       }
       .brand {
         display: flex;
@@ -233,37 +314,51 @@
         gap: 6px;
         font-weight: 600;
         letter-spacing: 0.2px;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .brand-dot {
         width: 7px;
         height: 7px;
         border-radius: 50%;
         background: #1db954;
+        flex-shrink: 0;
       }
       .mode-switch {
         display: flex;
         gap: 4px;
-        opacity: 0;
+        flex-shrink: 0;
+        opacity: 0.68;
         transition: opacity 0.18s ease;
       }
-      .app.hovered .mode-switch {
+      .app.hovered .mode-switch,
+      .mode-switch:hover {
         opacity: 1;
       }
       .mini-chip {
-        border: 1px solid rgba(255,255,255,0.22);
-        background: rgba(0,0,0,0.42);
+        border: 1px solid rgba(255,255,255,0.24);
+        background: rgba(0,0,0,0.48);
         color: #f0f0f0;
         border-radius: 999px;
-        padding: 2px 7px;
+        padding: 2px 8px;
         font-size: 10px;
+        line-height: 1.4;
         cursor: pointer;
+        transition: background 0.15s, border-color 0.15s, color 0.15s;
+      }
+      .mini-chip:hover {
+        background: rgba(255,255,255,0.16);
       }
       .mini-chip.active {
         border-color: #1db954;
-        color: #1db954;
+        background: rgba(29, 185, 84, 0.2);
+        color: #4bf088;
+        font-weight: 600;
       }
 
-      /* 封面區 */
+      /* 完整封面模式 */
       .cover-wrap {
         position: relative;
         flex: 1;
@@ -319,7 +414,7 @@
       .ctrl-sm {
         width: 34px;
         height: 34px;
-        background: rgba(0,0,0,0.35);
+        background: rgba(0,0,0,0.38);
       }
       .ctrl-play {
         width: 48px;
@@ -342,6 +437,16 @@
         justify-content: space-between;
         gap: 10px;
       }
+      .thumb-img {
+        display: none;
+        width: 44px;
+        height: 44px;
+        border-radius: 6px;
+        object-fit: cover;
+        flex-shrink: 0;
+        background: #242424;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+      }
       .meta-text {
         min-width: 0;
         flex: 1;
@@ -357,7 +462,7 @@
       }
       .artist {
         font-size: 12px;
-        color: rgba(255,255,255,0.74);
+        color: rgba(255,255,255,0.78);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -367,7 +472,7 @@
         width: 30px;
         height: 30px;
         flex-shrink: 0;
-        color: rgba(255,255,255,0.75);
+        color: rgba(255,255,255,0.78);
       }
       .like-btn.liked {
         color: #1db954;
@@ -380,7 +485,7 @@
       }
       .time {
         font-size: 10px;
-        color: rgba(255,255,255,0.7);
+        color: rgba(255,255,255,0.72);
         font-variant-numeric: tabular-nums;
         min-width: 28px;
       }
@@ -407,7 +512,6 @@
         box-shadow: 0 1px 4px rgba(0,0,0,0.45);
       }
 
-      /* 精簡模式 & 迷你長條模式專用控制列 */
       .inline-controls {
         display: none;
         align-items: center;
@@ -415,17 +519,20 @@
         flex-shrink: 0;
       }
 
-      /* Compact Mode */
+      /* 精簡卡片模式 */
       .app.mode-compact .content {
         padding: 10px 12px;
-        gap: 8px;
+        justify-content: space-between;
+        gap: 6px;
       }
       .app.mode-compact .cover-wrap {
         display: none;
       }
+      .app.mode-compact .thumb-img {
+        display: block;
+      }
       .app.mode-compact .inline-controls {
         display: flex;
-        justify-content: center;
       }
       .app.mode-compact .ctrl-play {
         width: 36px;
@@ -436,16 +543,26 @@
         height: 28px;
       }
 
-      /* Bar Mode */
+      /* 迷你長條模式（保留 top-bar 的切換按鈕！） */
       .app.mode-bar .content {
-        padding: 8px 10px;
+        padding: 7px 10px 9px;
         justify-content: center;
-        gap: 4px;
+        gap: 6px;
       }
-      .app.mode-bar .top-bar,
       .app.mode-bar .cover-wrap,
       .app.mode-bar .progress-wrap {
         display: none;
+      }
+      .app.mode-bar .top-bar {
+        justify-content: flex-end;
+      }
+      .app.mode-bar .brand {
+        display: none;
+      }
+      .app.mode-bar .thumb-img {
+        display: block;
+        width: 38px;
+        height: 38px;
       }
       .app.mode-bar .meta-row {
         gap: 8px;
@@ -494,13 +611,24 @@
     return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>`;
   }
 
-  function applyModeToPip(mode) {
+  function applyModeToPip(mode, tryResize = false) {
     if (!pipElements) return;
     pipElements.app.classList.remove("mode-full", "mode-compact", "mode-bar");
     pipElements.app.classList.add(`mode-${mode}`);
     pipElements.modeChips.forEach((chip) => {
       chip.classList.toggle("active", chip.dataset.mode === mode);
     });
+
+    if (tryResize && pipWindow && !pipWindow.closed) {
+      const preset = MODE_DEFAULT_SIZES[mode];
+      if (preset) {
+        try {
+          pipWindow.resizeTo(preset.width, preset.height);
+        } catch (_) {
+          // 部分瀏覽器環境可能限制程式調整 PiP 視窗大小
+        }
+      }
+    }
   }
 
   function renderPipState() {
@@ -514,13 +642,18 @@
       pipElements.title.title = state.title;
       pipElements.artist.textContent = state.artist;
       pipElements.artist.title = state.artist;
+
       if (state.cover) {
         pipElements.cover.src = state.cover;
         pipElements.cover.style.display = "block";
+        pipElements.thumb.src = state.cover;
+        pipElements.thumb.style.visibility = "visible";
         pipElements.ambientBg.style.backgroundImage = `url("${state.cover}")`;
       } else {
         pipElements.cover.removeAttribute("src");
         pipElements.cover.style.display = "none";
+        pipElements.thumb.removeAttribute("src");
+        pipElements.thumb.style.visibility = "hidden";
         pipElements.ambientBg.style.backgroundImage = "none";
       }
     }
@@ -534,7 +667,7 @@
     pipElements.likeBtn.classList.toggle("liked", state.isLiked);
     pipElements.likeBtn.innerHTML = state.isLiked ? svgLiked() : svgAdd();
     pipElements.likeBtn.title = state.isLiked ? "從音樂庫移除" : "加入已按讚的歌曲";
-    pipElements.likeBtn.style.opacity = state.hasLikeBtn ? "1" : "0.35";
+    pipElements.likeBtn.style.opacity = state.hasLikeBtn ? "1" : "0.4";
 
     if (!isSeeking) {
       const ratio = state.duration > 0 ? Math.min(100, (state.position / state.duration) * 100) : 0;
@@ -579,6 +712,7 @@
 
         <div class="info-section">
           <div class="meta-row">
+            <img class="thumb-img" alt="Cover" />
             <div class="meta-text">
               <div class="title" title="點擊返回 Spotify 分頁">讀取播放資訊中…</div>
               <div class="artist">open.spotify.com</div>
@@ -603,7 +737,6 @@
     doc.body.innerHTML = "";
     doc.body.appendChild(app);
 
-    // 跨視窗 PiP 中 CSS :hover 不會可靠觸發，因此改用 JS mouseenter / mouseleave
     app.addEventListener("mouseenter", () => app.classList.add("hovered"));
     app.addEventListener("mouseleave", () => app.classList.remove("hovered"));
 
@@ -612,7 +745,7 @@
       chip.addEventListener("click", async () => {
         const mode = chip.dataset.mode;
         await saveSettings({ mode });
-        applyModeToPip(mode);
+        applyModeToPip(mode, true);
       });
     });
 
@@ -625,13 +758,13 @@
     app.querySelectorAll(".btn-prev").forEach((btn) => {
       btn.addEventListener("click", () => {
         clickControl(S().prevButton);
-        setTimeout(renderPipState, 200);
+        setTimeout(renderPipState, 220);
       });
     });
     app.querySelectorAll(".btn-next").forEach((btn) => {
       btn.addEventListener("click", () => {
         clickControl(S().nextButton);
-        setTimeout(renderPipState, 200);
+        setTimeout(renderPipState, 220);
       });
     });
 
@@ -667,6 +800,7 @@
       app,
       ambientBg: app.querySelector(".ambient-bg"),
       cover: app.querySelector(".cover-img"),
+      thumb: app.querySelector(".thumb-img"),
       title: titleEl,
       artist: app.querySelector(".artist"),
       likeBtn,
@@ -677,7 +811,7 @@
       modeChips
     };
 
-    applyModeToPip(settings.mode);
+    applyModeToPip(settings.mode, false);
   }
 
   async function openPip() {
@@ -703,7 +837,6 @@
     buildPipDOM(win);
     renderPipState();
 
-    // 記住使用者最後拖曳調整的視窗大小
     win.addEventListener("resize", () => {
       if (!settings.rememberResize) return;
       clearTimeout(resizeSaveTimer);
@@ -776,7 +909,6 @@
     updateLauncherButton();
   }
 
-  // 接收來自 popup 的控制訊息
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || !msg.type) return;
 
@@ -792,7 +924,7 @@
     if (msg.type === "PIP_APPLY_SETTINGS") {
       if (msg.settings) {
         saveSettings(msg.settings).then(() => {
-          applyModeToPip(settings.mode);
+          applyModeToPip(settings.mode, true);
           sendResponse({ ok: true });
         });
         return true;
@@ -819,7 +951,6 @@
 
   loadSettings().then(() => {
     injectLauncherButton();
-    // 確保 Spotify SPA 切換畫面後按鈕仍在
     const observer = new MutationObserver(() => {
       if (!document.getElementById("spotify-custom-pip-launcher")) {
         injectLauncherButton();

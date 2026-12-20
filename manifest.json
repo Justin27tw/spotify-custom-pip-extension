@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Spotify 自訂置頂迷你播放器",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "免 API Key、免 Premium 限制。使用 Chrome Document Picture-in-Picture API 建立可自訂大小且永遠置頂的 Spotify 網頁版浮動播放器。",
   "permissions": [
     "storage",

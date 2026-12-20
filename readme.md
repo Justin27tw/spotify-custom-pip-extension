@@ -9,7 +9,7 @@
 
 
 ## 繁體中文說明
-&lt;a id=&quot;繁體中文說明&quot;&gt;&lt;/a&gt;
+<a id="繁體中文說明"></a>
 免 API Key、免後端、免 Premium 限制的 **Chrome Manifest V3 擴充功能**。透過 **Document Picture-in-Picture API** 在 `open.spotify.com` 開啟一個可自由調整大小、永遠置頂於所有網頁與視窗最上方的 Spotify 迷你播放器，並內建即時日期時間、城市氣溫與本次播放計時器。
 
 ### ✨ 功能特色
@@ -111,7 +111,7 @@
 
 
 ## English Guide
-&lt;a id=&quot;english-guide&quot;&gt;&lt;/a&gt;
+<a id="english-guide"></a>
 
 A zero-API-key, zero-dependency **Chrome Manifest V3 extension** for Spotify Web Player (`open.spotify.com`). Powered by the **Document Picture-in-Picture API**, it creates a resizable, always-on-top floating miniplayer with a live clock, auto-updating local weather, and an automatic session playback timer.
 
